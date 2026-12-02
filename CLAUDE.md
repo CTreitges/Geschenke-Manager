@@ -16,7 +16,6 @@ Trust-basierte Webapp (PWA, mobile-first, Deutsch) für Geburtstagsgeschenke im 
 | Tests | `npm test` (vitest) · Functions: `npm --prefix functions run build && npm --prefix functions test` |
 | Rules-Tests | `npm run test:rules` (Firestore-Emulator, `--project demo-geschenke`) |
 | E2E | `npm run e2e` (Emulatoren auth, firestore, functions; Playwright `e2e/playwright.config.ts`) |
-| Lint | `npm run lint` |
 | Build | `npx tsc -b && npm run build` |
 | Start (Dev) | `npm run dev` |
 | Design-Check | `npm run check:design` |

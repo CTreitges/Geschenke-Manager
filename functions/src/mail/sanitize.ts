@@ -7,7 +7,10 @@ const MAX_ADDRESS_LENGTH = 254;
 const MAX_NAME_LENGTH = 60;
 /** Übliche Zeichen vor dem @; keine Listen, Anzeigenamen oder Steuerzeichen. */
 const LOCAL_PATTERN = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
-const DOMAIN_PATTERN = /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/;
+/** Die Endung enthält einen Buchstaben, sonst wäre es eine IP-Adresse. */
+const DOMAIN_PATTERN = /^([a-z0-9_-]+\.)+[a-z0-9-]*[a-z][a-z0-9-]*$/;
+/** Daran schneidet domainToASCII ab oder wandelt um, statt abzulehnen. */
+const NOT_IN_DOMAIN = /[/?#\\%:]/;
 
 /**
  * Genau eine Mail-Adresse, sonst null (auch bei Listen oder falschem Typ). Die
@@ -19,7 +22,7 @@ export function singleAddress(value: unknown): string | null {
   const address = value.trim();
   if (/[\p{C}\p{Z}]/u.test(address)) return null;
   const [local, domain, ...rest] = address.split("@");
-  if (!domain || rest.length > 0 || !LOCAL_PATTERN.test(local)) return null;
+  if (!domain || rest.length > 0 || !LOCAL_PATTERN.test(local) || NOT_IN_DOMAIN.test(domain)) return null;
   const asciiDomain = domainToASCII(domain);
   return DOMAIN_PATTERN.test(asciiDomain) ? `${local}@${asciiDomain}` : null;
 }

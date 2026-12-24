@@ -13,6 +13,12 @@ describe("singleAddress", () => {
     expect(singleAddress("ben@müller.example")).toBe("ben@xn--mller-kva.example");
   });
 
+  it("macht aus einem Tippfehler keine andere Adresse", () => {
+    for (const domain of ["example.org/x", "example.org?x", "example.org#x", "example.org\\x", "example.org:25", "exa%6dple.org", "1.2.3"]) {
+      expect(singleAddress(`ben@${domain}`)).toBeNull();
+    }
+  });
+
   it("lehnt unsichtbare Zeichen und Punkte am Ende ab", () => {
     for (const a of ["\u0001ben@example.org", "b\u200ben@example.org", "ben\u007f@example.org", "ben@example.org.", "ben@example..org"]) {
       expect(singleAddress(a)).toBeNull();

@@ -1,11 +1,12 @@
+import { createRequire } from "node:module";
 import { expect, test } from "@playwright/test";
 import { GROUP_ID, GROUP_PASSWORD, getDb } from "../emu-seed.mjs";
 import { currentUid } from "../emu-session.mjs";
 import { loginAs } from "./helpers";
 
-// = JOIN_MAX_ATTEMPTS_PER_UID in functions/src/rateLimit.ts. Nicht importiert:
-// functions ist ein CommonJS-Paket, Playwright lädt die Spec als ESM.
-const JOIN_MAX_ATTEMPTS_PER_UID = 5;
+// Aus dem Build von functions (CommonJS, `pree2e` baut ihn), wie in push.spec.ts.
+const requireFunctions = createRequire(new URL("../../functions/package.json", import.meta.url));
+const { JOIN_MAX_ATTEMPTS_PER_UID } = requireFunctions("./lib/rateLimit.js") as { JOIN_MAX_ATTEMPTS_PER_UID: number };
 
 // Security Tier 2 (TS-GM) im Emulator: echte joinGroup-Function, echte
 // Rules, echte App.

@@ -211,7 +211,7 @@ function ensureFeedbackSubscription() {
       applyFeedbackSubscription();
     })
     .catch(() => {
-      /* anon auth failure — surface via permissionError, see setActiveGroup */
+      /* Anmeldung gescheitert (z. B. offline): Mit aktiver Gruppe protokolliert es setActiveGroup. */
     });
 }
 

@@ -80,10 +80,13 @@ function ipv6Groups(addr: string): number[] {
  * bekommt meist ein ganzes /64, die hinteren 64 Bit wechselt der Client
  * beliebig (Privacy Extensions) – sonst wäre jede Adresse ein neuer Zähler.
  * IPv4 bleibt, IPv4-mapped IPv6 (::ffff:a.b.c.d) zählt als IPv4.
+ * Leere oder kaputte Adressen haben keinen Schlüssel: In einem gemeinsamen
+ * Zähler würden sich fremde Leute gegenseitig aussperren.
  */
-export function ipBucket(ip: string): string {
+export function ipBucket(ip: string): string | undefined {
   const addr = ip.trim().replace(/%.*$/, "");
-  if (isIPv4(addr) || !isIPv6(addr)) return addr;
+  if (isIPv4(addr)) return addr;
+  if (!isIPv6(addr)) return undefined;
   const g = ipv6Groups(addr);
   if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
     return [g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff].join(".");
@@ -98,7 +101,7 @@ function expireAt(windowStart: number, windowMs: number): Date {
 
 export interface Caller {
   uid: string;
-  /** Client-IP laut rawRequest; fehlt sie, zählt nur die UID. */
+  /** Client-IP laut rawRequest; fehlt sie oder ist sie kaputt, zählt nur die UID. */
   ip?: string;
 }
 
@@ -111,7 +114,8 @@ function callerRules(prefix: string, caller: Caller, windowMs: number, maxPerUid
   const rules: LimitRule[] = [
     { scope: "uid", path: counterPath(prefix, "uid", caller.uid), max: maxPerUid, windowMs },
   ];
-  if (caller.ip) rules.push({ scope: "ip", path: counterPath(prefix, "ip", ipBucket(caller.ip)), max: maxPerIp, windowMs });
+  const bucket = caller.ip && ipBucket(caller.ip);
+  if (bucket) rules.push({ scope: "ip", path: counterPath(prefix, "ip", bucket), max: maxPerIp, windowMs });
   return rules;
 }
 

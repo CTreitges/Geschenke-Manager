@@ -8,12 +8,13 @@ const DUE = "02-22";
 const healthy = { name: "Zoe", birthday: DUE, email: "zoe@example.org" };
 
 const logged: string[] = [];
-const original = { log: console.log, error: console.error };
+const original = { log: console.log, error: console.error, warn: console.warn };
 beforeEach(() => {
   logged.length = 0;
   const capture = (...args: unknown[]) => void logged.push(args.map((a) => (a instanceof Error ? a.stack : JSON.stringify(a))).join(" "));
   console.log = capture;
   console.error = capture;
+  console.warn = capture;
 });
 afterEach(() => Object.assign(console, original));
 
@@ -69,7 +70,11 @@ describe("runBirthdayReminders", () => {
   });
 
   it("schreibt Personen gelöschter Gruppen nicht mehr an", async () => {
-    const { sent, run } = setup({ "groups/weg/persons/rest": healthy, "groups/b/persons/zoe": healthy });
+    // "weg" hat kein Gruppen-Dokument mehr, bei "a" läuft die Löschung noch.
+    const { sent, run } = setup(
+      { "groups/weg/persons/rest": healthy, "groups/a/persons/ada": healthy, "groups/b/persons/zoe": healthy },
+      { "_deletedGroups/a": { deletedAt: 1 } },
+    );
     await run();
     expect(sent.map((m) => m.groupId)).toEqual(["b"]);
   });
@@ -78,6 +83,8 @@ describe("runBirthdayReminders", () => {
     const { sent, run } = setup({ "groups/a/persons/viele": { ...healthy, email: "a@example.org, b@example.org" } });
     await run();
     expect(sent).toEqual([]);
+    expect(logged.join("\n")).toContain("groups/a/persons/viele skipped");
+    expect(logged.join("\n")).not.toContain("example.org");
   });
 
   it("schreibt bei einem Versandfehler keine Adresse ins Protokoll", async () => {

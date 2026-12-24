@@ -60,6 +60,27 @@ describe("Gruppe löschen", () => {
     expect(under("groups/g1")).toEqual([]);
   });
 
+  it.each(["groups/g1/persons/p1", "groups/g1/members/ana", "groups/g1/_meta/auth"])(
+    "lässt sich nach einem Abbruch bei %s ohne Reste an Personendaten beenden",
+    async (failAt) => {
+      let failed = false;
+      const { db, under } = setup(group(), {
+        onDelete: (path) => {
+          if (failed || path !== failAt) return;
+          failed = true;
+          throw new Error("DEADLINE_EXCEEDED");
+        },
+      });
+      await expect(runDeleteGroup(db, "ana", "g1", PASSWORD)).rejects.toThrow("DEADLINE_EXCEEDED");
+      if (failAt.includes("/persons/")) {
+        expect(under("groups/g1/gifts/")).toHaveLength(1);
+        await expect(runDeleteGroup(db, "ana", "g1", PASSWORD)).resolves.toEqual({ ok: true });
+        expect(under("groups/g1")).toEqual([]);
+      }
+      expect([...under("groups/g1/persons/"), ...under("groups/g1/gifts/")]).toEqual([]);
+    },
+  );
+
   it("archiviert einzelne Löschungen in lebenden Gruppen weiter", async () => {
     const { db, list } = setup();
     await archiveChange(db, {

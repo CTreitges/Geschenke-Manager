@@ -103,7 +103,6 @@ export const listMyGroups = onCall({ region: REGION }, async (request) => {
     .filter((x): x is string => !!x);
   logger.info("listMyGroups", {
     uid,
-    email: request.auth?.token?.email ?? null,
     isAnonymous: request.auth?.token?.firebase?.sign_in_provider === "anonymous",
     signInProvider: request.auth?.token?.firebase?.sign_in_provider ?? null,
     groupIds,

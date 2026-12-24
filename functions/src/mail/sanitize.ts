@@ -25,7 +25,7 @@ export function mailName(value: unknown): string {
     .replace(/(?!\u200d)\p{Cf}/gu, "")
     .replace(/[\p{Cc}\p{Z}]+/gu, " ")
     .replace(/[/\\:@<>]+/g, " ")
-    .replace(/([.。])(?=\S)/gu, "$1 ")
+    .replace(/([.。])(?=[^\s.。])/gu, "$1 ")
     .replace(/ {2,}/g, " ")
     .trim();
   return [...oneLine].slice(0, MAX_NAME_LENGTH).join("").trim();

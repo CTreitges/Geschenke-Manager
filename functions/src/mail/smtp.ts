@@ -52,7 +52,7 @@ export async function sendMailViaSmtp(
  * enthalten oft die Empfängeradresse.
  */
 export function mailErrorCode(err: unknown): string {
-  const { responseCode, code } = (err ?? {}) as { responseCode?: unknown; code?: unknown };
+  const { responseCode, code, name } = (err ?? {}) as { responseCode?: unknown; code?: unknown; name?: unknown };
   const parts = [responseCode, code].filter((c) => typeof c === "number" || typeof c === "string");
-  return parts.join(" ") || "unbekannt";
+  return parts.join(" ") || (typeof name === "string" ? name : "unbekannt");
 }

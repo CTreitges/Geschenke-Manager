@@ -19,6 +19,11 @@ describe("mailName", () => {
     expect(mailName("https://example.com/x")).toBe("https example. com x");
     expect(mailName("example．com")).toBe("example. com");
     expect(mailName("a@example.org")).toBe("a example. org");
+    expect(mailName("example..com")).toBe("example.. com");
+  });
+
+  it("lässt Auslassungspunkte zusammen", () => {
+    expect(mailName("Ben…")).toBe("Ben...");
   });
 
   it("entfernt Umbrüche und unsichtbare Zeichen", () => {

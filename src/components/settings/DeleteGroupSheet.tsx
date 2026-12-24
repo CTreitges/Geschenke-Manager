@@ -39,7 +39,7 @@ export function DeleteGroupSheet({
         toast.error("Falsches Passwort");
       } else {
         console.error(err);
-        toast.error("Löschen fehlgeschlagen");
+        toast.error("Löschen nicht abgeschlossen – bitte noch einmal versuchen");
       }
       setBusy(false);
       return;

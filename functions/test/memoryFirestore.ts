@@ -32,7 +32,7 @@ interface DocRef {
   create: (data: Data) => Promise<void>;
   set: (data: Data, opts?: { merge?: boolean }) => Promise<void>;
   update: (data: unknown, ...rest: unknown[]) => Promise<void>;
-  listCollections: () => Promise<{ id: string }[]>;
+  listCollections: () => Promise<CollRef[]>;
 }
 
 interface CollRef {
@@ -96,7 +96,7 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
       update: async (data) => applyUpdate(path, data),
       listCollections: async () => {
         const below = [...docs.keys()].filter((k) => k.startsWith(`${path}/`));
-        return [...new Set(below.map((k) => segments(k)[parts.length]))].map((id) => ({ id }));
+        return [...new Set(below.map((k) => segments(k)[parts.length]))].map((id) => collRef(`${path}/${id}`));
       },
     };
   }
@@ -141,7 +141,7 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
           return parts.length % 2 === 0 && parts[parts.length - 2] === id;
         }),
       ),
-    recursiveDelete: async (ref: DocRef) => {
+    recursiveDelete: async (ref: DocRef | CollRef) => {
       for (const path of [...docs.keys()].filter((k) => k === ref.path || k.startsWith(`${ref.path}/`))) {
         const before = docs.get(path) as Data;
         docs.delete(path);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { sendMailViaSmtp } from "./smtp";
+import { mailErrorCode, sendMailViaSmtp } from "./smtp";
 
 const MAIL = { to: "ben@example.org", subject: "Betreff", html: "<p>geheimer-link</p>", text: "geheimer-link" };
 const CONFIG = { user: "smtp-login", pass: "smtp-pass", from: "App <app@example.org>" };
@@ -45,5 +45,13 @@ describe("sendMailViaSmtp", () => {
     await send();
     expect(logged.join("\n")).toContain("<id-1>");
     expect(logged.join("\n")).not.toMatch(/ben@example\.org|smtp-login|smtp-pass|geheimer-link/);
+  });
+});
+
+describe("mailErrorCode", () => {
+  it("nennt Codes, sonst den Fehlernamen, nie den Fehlertext", () => {
+    expect(mailErrorCode(Object.assign(new Error("550 ben@example.org"), { responseCode: 550, code: "EENVELOPE" }))).toBe("550 EENVELOPE");
+    expect(mailErrorCode(new TypeError("ben@example.org"))).toBe("TypeError");
+    expect(mailErrorCode(undefined)).toBe("unbekannt");
   });
 });

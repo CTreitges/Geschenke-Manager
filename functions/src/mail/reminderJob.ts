@@ -1,5 +1,6 @@
 import type { Firestore, QueryDocumentSnapshot } from "firebase-admin/firestore";
 import { birthdayYearFor, daysUntil } from "../shared/dates";
+import { readLiveGroup } from "../groups";
 import { hasFreshOwnWish } from "../wishlistReminder";
 import { issueMagicToken } from "./magicToken";
 import { mailName, singleAddress } from "./sanitize";
@@ -75,7 +76,12 @@ async function remindPerson(
   };
 
   const email = singleAddress(person.email);
-  if (!email || person.emailOptIn === false) return false;
+  if (person.emailOptIn === false) return false;
+  if (!email) {
+    // Sonst bliebe unbemerkt, dass diese Person nie Post bekommt.
+    if (person.email) console.warn(`birthday-reminders: ${personDoc.ref.path} skipped: not a single valid address`);
+    return false;
+  }
   if (typeof person.birthday !== "string") return false;
 
   const groupRef = personDoc.ref.parent.parent;
@@ -92,8 +98,8 @@ async function remindPerson(
     const marker = `reminder-${stage.key}-${bdYear}`;
     if (person.notificationsSent?.[marker]) continue;
 
-    // Reste einer gelöschten Gruppe: niemanden mehr anschreiben.
-    if (!(await groupRef.get()).exists) return false;
+    // Gelöschte Gruppe oder Reste davon: niemanden mehr anschreiben.
+    if (!(await db.runTransaction((tx) => readLiveGroup(tx, db, groupRef.id)))) return false;
 
     // 30/14 Tage: entfällt nur bei einem frischen, eigenen Wunsch (B27) –
     // alte Wünsche und Einträge von Freunden zählen nicht.

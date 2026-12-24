@@ -69,6 +69,9 @@ export async function runCreateGroup(
   return { ok: true };
 }
 
+/** Ohne sie scheitert die Prüfung am Anfang von runDeleteGroup. */
+const KEPT_UNTIL_LAST = new Set(["members", "_meta"]);
+
 /** Kern von deleteGroup (index.ts prüft Auth und Eingaben). */
 export async function runDeleteGroup(
   db: Firestore,
@@ -80,13 +83,17 @@ export async function runDeleteGroup(
   await verifyPassword(db, groupId, password);
 
   // Zuerst der Sperrvermerk: Jede gelöschte Person löst archiveGroupDocChange
-  // aus, das sonst eine Kopie zurückschreibt. Scheitert das Löschen danach,
-  // bleibt er stehen, und ein neuer Versuch macht weiter.
+  // aus, das sonst eine Kopie zurückschreibt. Er bleibt auch stehen, wenn das
+  // Löschen danach scheitert.
   await db.doc(`${DELETED_GROUPS_COLLECTION}/${groupId}`).set({ deletedAt: Date.now() });
 
-  // Recursive delete handles all subcollections (persons, gifts,
-  // suggestions, wishlist, polls, members, _meta, _archive, _push,
-  // _debugPush) plus the group doc.
-  await db.recursiveDelete(db.doc(`groups/${groupId}`));
+  // Mitglieder und Passwort zuletzt: Bricht das Löschen vorher ab, kann
+  // dieselbe Person es wiederholen, und es macht mit dem Rest weiter.
+  const groupRef = db.doc(`groups/${groupId}`);
+  for (const collection of await groupRef.listCollections()) {
+    if (!KEPT_UNTIL_LAST.has(collection.id)) await db.recursiveDelete(collection);
+  }
+  // Rest der Gruppe samt allem, was Mitglieder inzwischen noch angelegt haben.
+  await db.recursiveDelete(groupRef);
   return { ok: true };
 }

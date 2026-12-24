@@ -1,7 +1,8 @@
 // In-Memory-Firestore für Unit-Tests der Functions (kein Emulator nötig).
 // Bildet nur ab, was polls/* und push/* aufrufen: doc/collection/
 // collectionGroup mit where("==")-Filter, getAll, create/update/set und
-// runTransaction (Reads zuerst, Writes beim Commit). Liegt außerhalb von
+// runTransaction (Reads zuerst, Writes beim Commit), dazu recursiveDelete,
+// listCollections, merge und Punktpfade in update. Liegt außerhalb von
 // src/, damit tsc es nicht nach lib/ baut und es nie deployt wird.
 
 import type { Firestore } from "firebase-admin/firestore";
@@ -12,6 +13,8 @@ type Data = Record<string, unknown>;
 export interface MemoryFirestoreOptions {
   /** Läuft vor jeder Transaktion — simuliert parallele Writes (z. B. Verlängern). */
   beforeTransaction?: (docs: Map<string, Data>) => void;
+  /** Läuft je von recursiveDelete gelöschtem Doc — ersetzt den Firestore-Trigger. */
+  onDelete?: (path: string, before: Data) => void;
 }
 
 interface Snap {
@@ -27,8 +30,9 @@ interface DocRef {
   parent: CollRef;
   get: () => Promise<Snap>;
   create: (data: Data) => Promise<void>;
-  set: (data: Data) => Promise<void>;
+  set: (data: Data, opts?: { merge?: boolean }) => Promise<void>;
   update: (data: unknown, ...rest: unknown[]) => Promise<void>;
+  listCollections: () => Promise<CollRef[]>;
 }
 
 interface CollRef {
@@ -61,7 +65,23 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
     const cur = docs.get(path);
     if (!cur) throw Object.assign(new Error(`NOT_FOUND ${path}`), { code: 5 });
     // Nur die Objekt-Form; die FieldPath-Form (Token-Cleanup) ist hier ein No-op.
-    if (data && typeof data === "object" && data.constructor === Object) docs.set(path, { ...cur, ...(data as Data) });
+    if (!data || typeof data !== "object" || data.constructor !== Object) return;
+    const next: Data = { ...cur };
+    for (const [key, value] of Object.entries(data)) {
+      const [field, ...rest] = key.split(".");
+      // Punktpfad "a.b" setzt nur den Eintrag b im Feld a.
+      next[field] = rest.length ? { ...(next[field] as Data | undefined), [rest.join(".")]: value } : value;
+    }
+    docs.set(path, next);
+  }
+
+  function applySet(path: string, data: Data, opts?: { merge?: boolean }) {
+    docs.set(path, opts?.merge ? { ...docs.get(path), ...data } : data);
+  }
+
+  function applyCreate(path: string, data: Data) {
+    if (docs.has(path)) throw Object.assign(new Error(`ALREADY_EXISTS ${path}`), { code: 6 });
+    docs.set(path, data);
   }
 
   function docRef(path: string): DocRef {
@@ -71,14 +91,13 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
       path,
       parent: collRef(parts.slice(0, -1).join("/")),
       get: async () => snapOf(path),
-      create: async (data) => {
-        if (docs.has(path)) throw Object.assign(new Error(`ALREADY_EXISTS ${path}`), { code: 6 });
-        docs.set(path, data);
-      },
-      set: async (data) => {
-        docs.set(path, data);
-      },
+      create: async (data) => applyCreate(path, data),
+      set: async (data, opts) => applySet(path, data, opts),
       update: async (data) => applyUpdate(path, data),
+      listCollections: async () => {
+        const below = [...docs.keys()].filter((k) => k.startsWith(`${path}/`));
+        return [...new Set(below.map((k) => segments(k)[parts.length]))].map((id) => collRef(`${path}/${id}`));
+      },
     };
   }
 
@@ -94,6 +113,8 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
         if (op !== "==") throw new Error(`memoryFirestore: Operator ${op} nicht unterstützt`);
         return query(paths, [...filters, [field, value]]);
       },
+      // Reihenfolge ist für die Tests egal.
+      orderBy: () => query(paths, filters),
       get: async () => {
         const matching = paths().filter((p) => filters.every(([f, v]) => docs.get(p)?.[f] === v));
         return { docs: matching.map(snapOf), size: matching.length, empty: matching.length === 0 };
@@ -106,7 +127,7 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
     collection: (path: string) => ({
       ...collRef(path),
       ...query(() => childrenOf(path)),
-      doc: (id: string) => docRef(`${path}/${id}`),
+      doc: (id: string = `auto${++autoId}`) => docRef(`${path}/${id}`),
       add: async (data: Data) => {
         const ref = docRef(`${path}/auto${++autoId}`);
         docs.set(ref.path, data);
@@ -120,6 +141,13 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
           return parts.length % 2 === 0 && parts[parts.length - 2] === id;
         }),
       ),
+    recursiveDelete: async (ref: DocRef | CollRef) => {
+      for (const path of [...docs.keys()].filter((k) => k === ref.path || k.startsWith(`${ref.path}/`))) {
+        const before = docs.get(path) as Data;
+        docs.delete(path);
+        options.onDelete?.(path, before);
+      }
+    },
     getAll: async (...refs: DocRef[]) => refs.map((r) => snapOf(r.path)),
     runTransaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
       options.beforeTransaction?.(docs);
@@ -130,8 +158,12 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
           writes.push(() => applyUpdate(ref.path, data));
           return tx;
         },
-        set: (ref: DocRef, data: Data) => {
-          writes.push(() => docs.set(ref.path, data));
+        set: (ref: DocRef, data: Data, opts?: { merge?: boolean }) => {
+          writes.push(() => applySet(ref.path, data, opts));
+          return tx;
+        },
+        create: (ref: DocRef, data: Data) => {
+          writes.push(() => applyCreate(ref.path, data));
           return tx;
         },
         delete: (ref: DocRef) => {

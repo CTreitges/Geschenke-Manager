@@ -1,24 +1,21 @@
 import * as admin from "firebase-admin";
-// FieldValue & Co. modular importieren: Der Functions-Emulator ersetzt
-// firebase-admin durch einen Proxy, der admin.firestore gebunden liefert –
-// statische Member wie admin.firestore.FieldValue sind dort undefined.
-import { FieldValue } from "firebase-admin/firestore";
 import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import { defineSecret, defineString } from "firebase-functions/params";
 import { logger } from "firebase-functions/v2";
 import * as crypto from "crypto";
-import * as nodemailer from "nodemailer";
-import { shouldArchive } from "./archive";
+import { archiveChange } from "./archiveChange";
+import { requireMember, runCreateGroup, runDeleteGroup } from "./groups";
 import { runJoinGroup } from "./join";
 import { clientIp } from "./rateLimit";
+import { redeemMagicToken } from "./mail/magicToken";
+import { runBirthdayReminders } from "./mail/reminderJob";
+import { sendMailViaSmtp, type MailContent } from "./mail/smtp";
+import { runTestMail } from "./mail/testMail";
 import { hashPassword, randomSalt, verifyPassword } from "./password";
-import { NOT_MEMBER_MESSAGE } from "./shared/errors";
 import { runBirthdayPush } from "./push/birthdayJob";
 import { runTestPush } from "./push/testPush";
-import { birthdayYearFor, daysUntil } from "./shared/dates";
-import { hasFreshOwnWish } from "./wishlistReminder";
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -32,44 +29,14 @@ const UNSUB_SECRET = defineSecret("UNSUB_SECRET");
 const BREVO_SMTP_USER = defineSecret("BREVO_SMTP_USER");
 const BREVO_SMTP_PASS = defineSecret("BREVO_SMTP_PASS");
 
-interface MailContent {
-  to: string;
-  subject: string;
-  html: string;
-  text: string;
+function sendMail(mail: MailContent): Promise<void> {
+  return sendMailViaSmtp(mail, {
+    user: BREVO_SMTP_USER.value(),
+    pass: BREVO_SMTP_PASS.value(),
+    from: MAIL_FROM.value(),
+  });
 }
 
-/**
- * Direct SMTP delivery via Brevo. The Firebase "Trigger Email" extension
- * had a transport-initialization bug in v0.2.7/v0.2.8 (transport.sendMail
- * was undefined even on a fresh container), so this bypasses it entirely
- * and goes straight through nodemailer with credentials from Secret Mgr.
- */
-async function sendMailViaSmtp(mail: MailContent): Promise<void> {
-  // Brevo: port 587 with STARTTLS (secure:false → upgrades after EHLO).
-  const user = BREVO_SMTP_USER.value();
-  console.log(
-    `SMTP: connecting smtp-relay.brevo.com:587 as ${user} → ${mail.to}`,
-  );
-  const transport = nodemailer.createTransport({
-    host: "smtp-relay.brevo.com",
-    port: 587,
-    secure: false,
-    auth: { user, pass: BREVO_SMTP_PASS.value() },
-    logger: true,
-    debug: true,
-  });
-  const info = await transport.sendMail({
-    from: MAIL_FROM.value(),
-    to: mail.to,
-    subject: mail.subject,
-    html: mail.html,
-    text: mail.text,
-  });
-  console.log(
-    `SMTP success: messageId=${info.messageId} response=${info.response}`,
-  );
-}
 const GROUP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{2,29}$/;
 function requireAuth(auth: { uid?: string } | undefined): string {
   if (!auth?.uid) {
@@ -95,46 +62,16 @@ function requirePassword(value: unknown, field = "password"): string {
   return value;
 }
 
-async function requireMember(groupId: string, uid: string): Promise<void> {
-  const member = await db.doc(`groups/${groupId}/members/${uid}`).get();
-  if (!member.exists) {
-    throw new HttpsError("permission-denied", NOT_MEMBER_MESSAGE);
-  }
-}
-
 // ─── createGroup ────────────────────────────────────────
 export const createGroup = onCall({ region: REGION }, async (request) => {
   const uid = requireAuth(request.auth);
   const groupId = requireGroupId((request.data as { groupId?: unknown })?.groupId);
   const password = requirePassword((request.data as { password?: unknown })?.password);
 
-  const groupRef = db.doc(`groups/${groupId}`);
-  const existing = await groupRef.get();
-  if (existing.exists) {
-    throw new HttpsError("already-exists", "Group already exists");
-  }
-
-  const salt = randomSalt();
-  const hash = await hashPassword(password, salt);
-
-  const batch = db.batch();
-  batch.set(groupRef, {
-    defaultBudget: 10,
-    darkMode: true,
-    createdAt: Date.now(),
-  });
-  batch.set(db.doc(`groups/${groupId}/_meta/auth`), {
-    salt,
-    hash,
-    version: 1,
-  });
-  batch.set(db.doc(`groups/${groupId}/members/${uid}`), {
-    joinedAt: Date.now(),
-    uid,
-  });
-  await batch.commit();
-
-  return { ok: true };
+  const caller = { uid, ip: clientIp(request.rawRequest) };
+  return runCreateGroup(db, caller, groupId, password, Date.now(), (info) =>
+    logger.warn("createGroup rate-limited", info),
+  );
 });
 
 // ─── joinGroup ──────────────────────────────────────────
@@ -166,7 +103,6 @@ export const listMyGroups = onCall({ region: REGION }, async (request) => {
     .filter((x): x is string => !!x);
   logger.info("listMyGroups", {
     uid,
-    email: request.auth?.token?.email ?? null,
     isAnonymous: request.auth?.token?.firebase?.sign_in_provider === "anonymous",
     signInProvider: request.auth?.token?.firebase?.sign_in_provider ?? null,
     groupIds,
@@ -188,7 +124,7 @@ export const changePassword = onCall({ region: REGION }, async (request) => {
     "newPassword",
   );
 
-  await requireMember(groupId, uid);
+  await requireMember(db, groupId, uid);
   await verifyPassword(db, groupId, oldPassword);
 
   const newSalt = randomSalt();
@@ -230,33 +166,11 @@ export const deleteGroup = onCall({ region: REGION }, async (request) => {
   const groupId = requireGroupId((request.data as { groupId?: unknown })?.groupId);
   const password = requirePassword((request.data as { password?: unknown })?.password);
 
-  await requireMember(groupId, uid);
-  await verifyPassword(db, groupId, password);
-
-  // Recursive delete handles all subcollections (persons, gifts,
-  // suggestions, wishlist, polls, members, _meta, _archive, _push,
-  // _debugPush) plus the group doc.
-  await db.recursiveDelete(db.doc(`groups/${groupId}`));
-
-  return { ok: true };
+  return runDeleteGroup(db, uid, groupId, password);
 });
 
 // ─── Birthday-reminder helpers ──────────────────────────
 
-interface ReminderStage {
-  days: number;
-  key: "60d" | "30d" | "14d";
-  conditional: boolean; // true → nur senden, wenn kein frischer eigener Wunsch existiert
-}
-
-const REMINDER_STAGES: ReminderStage[] = [
-  { days: 60, key: "60d", conditional: false },
-  { days: 30, key: "30d", conditional: true },
-  { days: 14, key: "14d", conditional: true },
-];
-
-const REMINDER_TOLERANCE_DAYS = 2;
-const MAGIC_TOKEN_TTL_MS = 7 * 86_400_000;
 const UNSUB_TOKEN_TTL_MS = 365 * 86_400_000;
 
 function escapeHtml(s: string): string {
@@ -370,96 +284,21 @@ export const sendBirthdayReminders = onSchedule(
     secrets: [UNSUB_SECRET, BREVO_SMTP_USER, BREVO_SMTP_PASS],
   },
   async () => {
-    const today = new Date();
-    const personsSnap = await db.collectionGroup("persons").get();
-    let queued = 0;
-    let scanned = 0;
-
-    for (const personDoc of personsSnap.docs) {
-      scanned += 1;
-      const person = personDoc.data() as {
-        name?: string;
-        birthday?: string;
-        email?: string;
-        emailOptIn?: boolean;
-        notificationsSent?: Record<string, number>;
-      };
-
-      const email = person.email?.trim();
-      if (!email) continue;
-      if (person.emailOptIn === false) continue;
-      if (!person.birthday) continue;
-
-      const groupId = personDoc.ref.parent.parent?.id;
-      if (!groupId) continue;
-
-      const daysLeft = daysUntil(person.birthday, today);
-      const bdYear = birthdayYearFor(person.birthday, today);
-      if (daysLeft == null || bdYear == null) continue;
-
-      for (const stage of REMINDER_STAGES) {
-        if (Math.abs(daysLeft - stage.days) > REMINDER_TOLERANCE_DAYS) continue;
-
-        const marker = `reminder-${stage.key}-${bdYear}`;
-        if (person.notificationsSent?.[marker]) continue;
-
-        // 30/14 Tage: entfällt nur bei einem frischen, eigenen Wunsch (B27) –
-        // alte Wünsche und Einträge von Freunden zählen nicht.
-        if (stage.conditional) {
-          if (await hasFreshOwnWish(db, groupId, personDoc.id, Date.now())) {
-            // Still mark as "sent" so we don't re-check next day.
-            await personDoc.ref.update({
-              [`notificationsSent.${marker}`]: Date.now(),
-            });
-            continue;
-          }
-        }
-
-        // Magic token (single-use, 7d).
-        const magicToken = crypto.randomBytes(32).toString("hex");
-        const now = Date.now();
-        await db.doc(`magic_tokens/${magicToken}`).set({
-          groupId,
-          personId: personDoc.id,
-          scope: "wishlist",
-          createdAt: now,
-          expiresAt: now + MAGIC_TOKEN_TTL_MS,
-        });
-
-        const magicLink = `${APP_URL}/m/${magicToken}`;
-        const unsubLink = `${APP_URL}/unsub?t=${signUnsubToken(personDoc.id, groupId)}`;
-
-        try {
-          await sendMailViaSmtp(
-            buildBirthdayMail({
-              to: email,
-              name: person.name ?? "",
-              daysLeft: stage.days,
-              magicLink,
-              unsubLink,
-            }),
-          );
-        } catch (err) {
-          console.error(
-            `Failed to send reminder for ${personDoc.id} in ${groupId}:`,
-            err,
-          );
-          // Don't mark sent — try again on next cron tick.
-          continue;
-        }
-
-        await personDoc.ref.update({
-          [`notificationsSent.${marker}`]: now,
-        });
-
-        queued += 1;
-        // Send at most one mail per person per run.
-        break;
-      }
-    }
-
+    const { scanned, queued, failed } = await runBirthdayReminders(
+      db,
+      ({ to, name, daysLeft, magicToken, personId, groupId }) =>
+        sendMail(
+          buildBirthdayMail({
+            to,
+            name,
+            daysLeft,
+            magicLink: `${APP_URL}/m/${magicToken}`,
+            unsubLink: `${APP_URL}/unsub?t=${signUnsubToken(personId, groupId)}`,
+          }),
+        ),
+    );
     console.log(
-      `birthday-reminders: scanned ${scanned} persons, queued ${queued} mails`,
+      `birthday-reminders: scanned ${scanned} persons, queued ${queued} mails, ${failed} failed`,
     );
   },
 );
@@ -476,40 +315,7 @@ export const consumeMagicToken = onCall({ region: REGION }, async (request) => {
     throw new HttpsError("invalid-argument", "Invalid token format");
   }
 
-  const tokenRef = db.doc(`magic_tokens/${tokenStr}`);
-  const result = await db.runTransaction(async (tx) => {
-    const snap = await tx.get(tokenRef);
-    if (!snap.exists) {
-      throw new HttpsError("not-found", "Token unknown or already cleaned up");
-    }
-    const data = snap.data() as {
-      groupId?: string;
-      personId?: string;
-      expiresAt?: number;
-      consumedAt?: number;
-    };
-    if (typeof data.groupId !== "string" || typeof data.personId !== "string") {
-      throw new HttpsError("internal", "Token payload malformed");
-    }
-    if (data.consumedAt) {
-      throw new HttpsError("failed-precondition", "Token already used");
-    }
-    if (typeof data.expiresAt === "number" && Date.now() > data.expiresAt) {
-      throw new HttpsError("deadline-exceeded", "Token expired");
-    }
-    tx.update(tokenRef, { consumedAt: Date.now(), consumedBy: uid });
-    return { groupId: data.groupId, personId: data.personId };
-  });
-
-  // Make caller a member (idempotent — merge:true).
-  await db
-    .doc(`groups/${result.groupId}/members/${uid}`)
-    .set(
-      { joinedAt: Date.now(), uid, viaMagicLink: true },
-      { merge: true },
-    );
-
-  return result;
+  return redeemMagicToken(db, uid, tokenStr);
 });
 
 // ─── unsubscribeEmail (HTTP, HMAC-signed token) ─────────
@@ -555,7 +361,7 @@ export const unsubscribeEmail = onRequest(
 // User-facing knob in the Person profile. Sends one immediate mail to
 // person.email so they can confirm the whole chain works (Trigger Email
 // extension, SMTP credentials, sender verification). Caller must be a
-// member of the group.
+// member of the group; limits and checks: mail/testMail.ts.
 export const sendTestMail = onCall(
   { region: REGION, secrets: [UNSUB_SECRET, BREVO_SMTP_USER, BREVO_SMTP_PASS] },
   async (request) => {
@@ -568,48 +374,41 @@ export const sendTestMail = onCall(
       throw new HttpsError("invalid-argument", "personId required");
     }
 
-    await requireMember(groupId, uid);
-
-    const personSnap = await db.doc(`groups/${groupId}/persons/${personId}`).get();
-    if (!personSnap.exists) {
-      throw new HttpsError("not-found", "Person not found");
-    }
-    const person = personSnap.data() as {
-      name?: string;
-      email?: string;
-    };
-    const email = person.email?.trim();
-    if (!email) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Person hat keine E-Mail hinterlegt",
-      );
-    }
-
-    // Issue a real magic token so the test mail's link is a working
-    // wishlist-shortcut, not a dead URL.
-    const magicToken = crypto.randomBytes(32).toString("hex");
-    const now = Date.now();
-    await db.doc(`magic_tokens/${magicToken}`).set({
+    const caller = { uid, ip: clientIp(request.rawRequest) };
+    return runTestMail(
+      db,
+      caller,
       groupId,
       personId,
-      scope: "wishlist",
-      createdAt: now,
-      expiresAt: now + MAGIC_TOKEN_TTL_MS,
-    });
-    const magicLink = `${APP_URL}/m/${magicToken}`;
-    const unsubLink = `${APP_URL}/unsub?t=${signUnsubToken(personId, groupId)}`;
+      ({ to, name, magicToken }) =>
+        sendMail(
+          buildTestMail({
+            to,
+            name,
+            magicLink: `${APP_URL}/m/${magicToken}`,
+            unsubLink: `${APP_URL}/unsub?t=${signUnsubToken(personId, groupId)}`,
+          }),
+        ),
+      Date.now(),
+      (info) => logger.warn("sendTestMail rate-limited", info),
+    );
+  },
+);
 
-    const safeName = escapeHtml(person.name ?? "");
-    const safeMagic = escapeHtml(magicLink);
-    const safeUnsub = escapeHtml(unsubLink);
-
-    console.log(`sendTestMail: person=${personId} email=${email}`);
-    try {
-      await sendMailViaSmtp({
-        to: email,
-        subject: "🧪 Test-Mail vom Geschenke-Manager",
-        html: `<!DOCTYPE html>
+function buildTestMail(opts: {
+  to: string;
+  name: string;
+  magicLink: string;
+  unsubLink: string;
+}): MailContent {
+  const { to, name, magicLink, unsubLink } = opts;
+  const safeName = escapeHtml(name);
+  const safeMagic = escapeHtml(magicLink);
+  const safeUnsub = escapeHtml(unsubLink);
+  return {
+    to,
+    subject: "🧪 Test-Mail vom Geschenke-Manager",
+    html: `<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><title>Test-Mail</title></head>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#FAF7F2;color:#1C1917;padding:24px;margin:0;">
   <div style="max-width:560px;margin:0 auto;background:white;border-radius:16px;padding:32px;border:1px solid #F0EBE6;">
@@ -634,7 +433,7 @@ export const sendTestMail = onCall(
     <a href="${safeUnsub}" style="color:#A8A29E;">Mail-Erinnerungen abbestellen</a>
   </p>
 </body></html>`,
-        text: `Hi ${person.name ?? ""},
+    text: `Hi ${name},
 
 das ist eine Test-Mail vom Geschenke-Manager.
 
@@ -644,16 +443,8 @@ Test-Link (öffnet Wunschliste, ohne Passwort, 7 Tage gültig):
 ${magicLink}
 
 Abbestellen: ${unsubLink}`,
-      });
-    } catch (err) {
-      console.error("sendTestMail SMTP error:", err);
-      const msg = (err as { message?: string })?.message ?? String(err);
-      throw new HttpsError("internal", `SMTP-Fehler: ${msg}`);
-    }
-
-    return { ok: true };
-  },
-);
+  };
+}
 
 // ─── sendTestPush (manueller Push-Check) ─────────────────
 // Einstellungen → Mitteilungen → „Test-Push senden“: schickt an alle Geräte-
@@ -664,7 +455,7 @@ export const sendTestPush = onCall({ region: REGION }, async (request) => {
   const groupId = requireGroupId(
     (request.data as { groupId?: unknown })?.groupId,
   );
-  await requireMember(groupId, uid);
+  await requireMember(db, groupId, uid);
   return runTestPush(db, uid, groupId);
 });
 
@@ -705,50 +496,13 @@ export const archiveGroupDocChange = onDocumentWritten(
     const { groupId, collectionId, docId } = event.params;
     const before = event.data?.before;
     const after = event.data?.after;
-    const beforeData = before?.exists ? before.data() : undefined;
-    const afterData = after?.exists ? after.data() : undefined;
-    // !beforeData: Create-Events brauchen kein Archiv (auch in shouldArchive).
-    if (!beforeData || !shouldArchive(collectionId, beforeData, afterData)) return;
-
-    const op = !after?.exists ? "delete" : "update";
-
-    const archiveRef = db
-      .collection("groups")
-      .doc(groupId)
-      .collection("_archive")
-      .doc();
-
-    await archiveRef.set({
-      collection: collectionId,
+    await archiveChange(db, {
+      groupId,
+      collectionId,
       docId,
-      op,
-      data: beforeData,
-      archivedAt: FieldValue.serverTimestamp(),
+      before: before?.exists ? before.data() : undefined,
+      after: after?.exists ? after.data() : undefined,
     });
-
-    logger.info("archived", { groupId, collectionId, docId, op });
-
-    // Cleanup: max 20 Archive pro (collection, docId). Älteste werden
-    // entfernt, damit eine einzelne Karte nicht hunderte Versionen
-    // ansammelt.
-    try {
-      const snap = await db
-        .collection("groups")
-        .doc(groupId)
-        .collection("_archive")
-        .where("collection", "==", collectionId)
-        .where("docId", "==", docId)
-        .orderBy("archivedAt", "desc")
-        .get();
-      if (snap.size > 20) {
-        const toDelete = snap.docs.slice(20);
-        const batch = db.batch();
-        toDelete.forEach((d) => batch.delete(d.ref));
-        await batch.commit();
-      }
-    } catch (err) {
-      logger.warn("archive cleanup failed", { err });
-    }
   },
 );
 

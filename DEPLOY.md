@@ -64,6 +64,13 @@ firebase deploy --only functions --project geschenke-manager-ec19e
 Aktualisiert alle 14 Functions auf Node 22, legt den Scheduler-Job `sweepPolls` und den
 Trigger `onPollWritten` an. Lösch-Prompt → **Nein**.
 
+```bash
+# 6) Einmalig: abgelaufene Zähler der Rate-Limits automatisch löschen lassen
+gcloud firestore fields ttls update expireAt --collection-group=_rateLimits \
+  --enable-ttl --project=geschenke-manager-ec19e
+```
+Die Zähler enthalten Client-IPs und gehashte Mail-Adressen. Ohne diese Regel bleiben sie liegen.
+
 ## 3. Smoke-Test nach Schritt 5
 
 - „Test-Push senden“ auf Android-Chrome und iPhone-Home-Screen-App → Meldung kommt.

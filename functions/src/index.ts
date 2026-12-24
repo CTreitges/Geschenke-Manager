@@ -68,7 +68,10 @@ export const createGroup = onCall({ region: REGION }, async (request) => {
   const groupId = requireGroupId((request.data as { groupId?: unknown })?.groupId);
   const password = requirePassword((request.data as { password?: unknown })?.password);
 
-  return runCreateGroup(db, { uid, ip: clientIp(request.rawRequest) }, groupId, password);
+  const caller = { uid, ip: clientIp(request.rawRequest) };
+  return runCreateGroup(db, caller, groupId, password, Date.now(), (info) =>
+    logger.warn("createGroup rate-limited", info),
+  );
 });
 
 // ─── joinGroup ──────────────────────────────────────────
@@ -282,7 +285,7 @@ export const sendBirthdayReminders = onSchedule(
     secrets: [UNSUB_SECRET, BREVO_SMTP_USER, BREVO_SMTP_PASS],
   },
   async () => {
-    const { scanned, queued } = await runBirthdayReminders(
+    const { scanned, queued, failed } = await runBirthdayReminders(
       db,
       ({ to, name, daysLeft, magicToken, personId, groupId }) =>
         sendMail(
@@ -296,7 +299,7 @@ export const sendBirthdayReminders = onSchedule(
         ),
     );
     console.log(
-      `birthday-reminders: scanned ${scanned} persons, queued ${queued} mails`,
+      `birthday-reminders: scanned ${scanned} persons, queued ${queued} mails, ${failed} failed`,
     );
   },
 );
@@ -359,7 +362,7 @@ export const unsubscribeEmail = onRequest(
 // User-facing knob in the Person profile. Sends one immediate mail to
 // person.email so they can confirm the whole chain works (Trigger Email
 // extension, SMTP credentials, sender verification). Caller must be a
-// member of the group.
+// member of the group; limits and checks: mail/testMail.ts.
 export const sendTestMail = onCall(
   { region: REGION, secrets: [UNSUB_SECRET, BREVO_SMTP_USER, BREVO_SMTP_PASS] },
   async (request) => {
@@ -373,15 +376,22 @@ export const sendTestMail = onCall(
     }
 
     const caller = { uid, ip: clientIp(request.rawRequest) };
-    return runTestMail(db, caller, groupId, personId, ({ to, name, magicToken }) =>
-      sendMail(
-        buildTestMail({
-          to,
-          name,
-          magicLink: `${APP_URL}/m/${magicToken}`,
-          unsubLink: `${APP_URL}/unsub?t=${signUnsubToken(personId, groupId)}`,
-        }),
-      ),
+    return runTestMail(
+      db,
+      caller,
+      groupId,
+      personId,
+      ({ to, name, magicToken }) =>
+        sendMail(
+          buildTestMail({
+            to,
+            name,
+            magicLink: `${APP_URL}/m/${magicToken}`,
+            unsubLink: `${APP_URL}/unsub?t=${signUnsubToken(personId, groupId)}`,
+          }),
+        ),
+      Date.now(),
+      (info) => logger.warn("sendTestMail rate-limited", info),
     );
   },
 );

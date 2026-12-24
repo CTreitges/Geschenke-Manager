@@ -42,6 +42,8 @@ export default function CreateGroup() {
           toast.error("Ungültige Gruppen-ID oder Passwort");
         } else if (code === "functions/unauthenticated") {
           toast.error("Anonyme Anmeldung läuft noch — gleich nochmal");
+        } else if (code === "functions/resource-exhausted") {
+          toast.error("Zu viele Versuche – bitte in einer Stunde erneut probieren");
         } else {
           console.error(err);
           toast.error("Erstellen fehlgeschlagen");

@@ -1,7 +1,9 @@
 import type { Firestore } from "firebase-admin/firestore";
+import { createHash } from "crypto";
 import { isIPv4, isIPv6 } from "net";
 
-// Rate-Limit für joinGroup (Security Tier 2). Gezählt wird je Aufrufer –
+// Rate-Limits der Functions: joinGroup (Security Tier 2), createGroup und
+// sendTestMail. Für joinGroup gilt: Gezählt wird je Aufrufer –
 // nie je Gruppe allein, sonst könnte ein Dritter mit falschen Passwörtern
 // alle echten Mitglieder einer Gruppe aussperren.
 //  - uid: enge Grenze; reicht gegen einen einzelnen Client.
@@ -13,10 +15,31 @@ export const JOIN_WINDOW_MS = 15 * 60 * 1000;
 export const JOIN_MAX_ATTEMPTS_PER_UID = 5;
 export const JOIN_MAX_ATTEMPTS_PER_IP = 20;
 
+const HOUR_MS = 60 * 60 * 1000;
+const CREATE_WINDOW_MS = HOUR_MS;
+const CREATE_MAX_PER_UID = 10;
+const CREATE_MAX_PER_IP = 30;
+
+// Test-Mails: Die Grenze je Empfänger schützt Dritte, die Gesamtgrenze das
+// Tageskontingent des Mailanbieters, das auch die Erinnerungen brauchen.
+const TEST_MAIL_WINDOW_MS = 24 * HOUR_MS;
+const TEST_MAIL_MAX_PER_UID = 5;
+const TEST_MAIL_MAX_PER_IP = 10;
+const TEST_MAIL_MAX_PER_RECIPIENT = 3;
+const TEST_MAIL_MAX_TOTAL = 50;
+
 /** Zähler-Sammlung; in firestore.rules für Clients komplett gesperrt. */
 export const RATE_LIMIT_COLLECTION = "_rateLimits";
 
-export type LimitScope = "uid" | "ip";
+export type LimitScope = "uid" | "ip" | "recipient" | "total";
+
+/** Ein Zähler: höchstens `max` Versuche je Fenster. */
+interface LimitRule {
+  scope: LimitScope;
+  path: string;
+  max: number;
+  windowMs: number;
+}
 
 interface Counter {
   count: number;
@@ -69,60 +92,100 @@ export function ipBucket(ip: string): string {
 }
 
 /** Für eine Firestore-TTL-Policy auf `_rateLimits.expireAt` (DEPLOY-Hinweis). */
-function expireAt(windowStart: number): Date {
-  return new Date(windowStart + 2 * JOIN_WINDOW_MS);
+function expireAt(windowStart: number, windowMs: number): Date {
+  return new Date(windowStart + 2 * windowMs);
 }
 
-export interface JoinCaller {
+export interface Caller {
   uid: string;
   /** Client-IP laut rawRequest; fehlt sie, zählt nur die UID. */
   ip?: string;
 }
 
-function counterPath(scope: LimitScope, key: string): string {
+function counterPath(prefix: string, scope: LimitScope, key: string): string {
   // IPv6 enthält ":" – in Doc-IDs erlaubt, "/" nicht.
-  return `${RATE_LIMIT_COLLECTION}/join_${scope}_${key.replace(/\//g, "_")}`;
+  return `${RATE_LIMIT_COLLECTION}/${prefix}_${scope}_${key.replace(/\//g, "_")}`;
 }
 
-function scopesOf(caller: JoinCaller): { scope: LimitScope; key: string; max: number }[] {
-  const scopes: { scope: LimitScope; key: string; max: number }[] = [
-    { scope: "uid", key: caller.uid, max: JOIN_MAX_ATTEMPTS_PER_UID },
+function callerRules(prefix: string, caller: Caller, windowMs: number, maxPerUid: number, maxPerIp: number): LimitRule[] {
+  const rules: LimitRule[] = [
+    { scope: "uid", path: counterPath(prefix, "uid", caller.uid), max: maxPerUid, windowMs },
   ];
-  if (caller.ip) scopes.push({ scope: "ip", key: ipBucket(caller.ip), max: JOIN_MAX_ATTEMPTS_PER_IP });
-  return scopes;
+  if (caller.ip) rules.push({ scope: "ip", path: counterPath(prefix, "ip", ipBucket(caller.ip)), max: maxPerIp, windowMs });
+  return rules;
 }
 
-function current(data: Partial<Counter> | undefined, now: number): Counter {
+const joinRules = (caller: Caller): LimitRule[] =>
+  callerRules("join", caller, JOIN_WINDOW_MS, JOIN_MAX_ATTEMPTS_PER_UID, JOIN_MAX_ATTEMPTS_PER_IP);
+
+function current(data: Partial<Counter> | undefined, now: number, windowMs: number): Counter {
   if (!data || typeof data.count !== "number" || typeof data.windowStart !== "number") {
     return { count: 0, windowStart: now };
   }
-  if (now - data.windowStart >= JOIN_WINDOW_MS) return { count: 0, windowStart: now };
+  if (now - data.windowStart >= windowMs) return { count: 0, windowStart: now };
   return { count: data.count, windowStart: data.windowStart };
+}
+
+/**
+ * Zählt einen Versuch in allen Zählern oder, wenn einer voll ist, in keinem.
+ * Liefert den gesperrten Scope oder null (Versuch gezählt).
+ */
+async function reserve(db: Firestore, rules: LimitRule[], now: number): Promise<LimitScope | null> {
+  return db.runTransaction(async (tx) => {
+    const refs = rules.map((r) => db.doc(r.path));
+    const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+    const counters = snaps.map((s, i) => current(s.data() as Partial<Counter> | undefined, now, rules[i].windowMs));
+    const blocked = rules.find((r, i) => counters[i].count >= r.max);
+    if (blocked) return blocked.scope;
+    refs.forEach((ref, i) => {
+      const c = counters[i];
+      tx.set(ref, { count: c.count + 1, windowStart: c.windowStart, expireAt: expireAt(c.windowStart, rules[i].windowMs) });
+    });
+    return null;
+  });
 }
 
 /**
  * Reserviert einen Versuch in einer Transaktion, *bevor* das Passwort
  * geprüft wird – sonst kämen parallele Anfragen alle an der Grenze vorbei.
- * Liefert den gesperrten Scope oder null (Versuch gezählt).
  */
-export async function reserveJoinAttempt(
+export async function reserveJoinAttempt(db: Firestore, caller: Caller, now: number): Promise<LimitScope | null> {
+  return reserve(db, joinRules(caller), now);
+}
+
+/** Zählt jeden Anlege-Versuch, auch für vergebene IDs (nicht durchprobierbar). */
+export async function reserveGroupCreation(db: Firestore, caller: Caller, now: number): Promise<LimitScope | null> {
+  return reserve(db, callerRules("create", caller, CREATE_WINDOW_MS, CREATE_MAX_PER_UID, CREATE_MAX_PER_IP), now);
+}
+
+/** Gehashter Schlüssel je Postfach; "Ben+x@…" zählt wie "ben@…". */
+function recipientKey(address: string): string {
+  const mailbox = address.toLowerCase().replace(/\+[^@]*@/, "@");
+  return createHash("sha256").update(mailbox).digest("hex").slice(0, 32);
+}
+
+/** Zählt eine Test-Mail je Nutzer, Client-IP, Empfänger und insgesamt. */
+export async function reserveTestMail(
   db: Firestore,
-  caller: JoinCaller,
+  caller: Caller,
+  recipient: string,
   now: number,
 ): Promise<LimitScope | null> {
-  const scopes = scopesOf(caller);
-  return db.runTransaction(async (tx) => {
-    const refs = scopes.map((s) => db.doc(counterPath(s.scope, s.key)));
-    const snaps = await Promise.all(refs.map((r) => tx.get(r)));
-    const counters = snaps.map((s) => current(s.data() as Partial<Counter> | undefined, now));
-    const blocked = scopes.find((s, i) => counters[i].count >= s.max);
-    if (blocked) return blocked.scope;
-    refs.forEach((ref, i) => {
-      const c = counters[i];
-      tx.set(ref, { count: c.count + 1, windowStart: c.windowStart, expireAt: expireAt(c.windowStart) });
-    });
-    return null;
-  });
+  const windowMs = TEST_MAIL_WINDOW_MS;
+  return reserve(
+    db,
+    [
+      ...callerRules("testmail", caller, windowMs, TEST_MAIL_MAX_PER_UID, TEST_MAIL_MAX_PER_IP),
+      {
+        scope: "recipient",
+        path: counterPath("testmail", "recipient", recipientKey(recipient)),
+        max: TEST_MAIL_MAX_PER_RECIPIENT,
+        windowMs,
+      },
+      { scope: "total", path: counterPath("testmail", "total", "all"), max: TEST_MAIL_MAX_TOTAL, windowMs },
+    ],
+    now,
+  );
 }
 
 /**
@@ -131,15 +194,16 @@ export async function reserveJoinAttempt(
  * die Fehlversuche gegen eine fremde Gruppe zurück. Echte Beitritte aus
  * einem WLAN verbrauchen so keine IP-Versuche.
  */
-export async function releaseJoinAttempt(db: Firestore, caller: JoinCaller, now: number): Promise<void> {
-  const scopes = scopesOf(caller);
+export async function releaseJoinAttempt(db: Firestore, caller: Caller, now: number): Promise<void> {
+  const rules = joinRules(caller);
   await db.runTransaction(async (tx) => {
-    const refs = scopes.map((s) => db.doc(counterPath(s.scope, s.key)));
+    const refs = rules.map((r) => db.doc(r.path));
     const snaps = await Promise.all(refs.map((r) => tx.get(r)));
     refs.forEach((ref, i) => {
       if (!snaps[i].exists) return;
-      const c = current(snaps[i].data() as Partial<Counter> | undefined, now);
-      if (c.count > 0) tx.set(ref, { count: c.count - 1, windowStart: c.windowStart, expireAt: expireAt(c.windowStart) });
+      const { windowMs } = rules[i];
+      const c = current(snaps[i].data() as Partial<Counter> | undefined, now, windowMs);
+      if (c.count > 0) tx.set(ref, { count: c.count - 1, windowStart: c.windowStart, expireAt: expireAt(c.windowStart, windowMs) });
     });
   });
 }

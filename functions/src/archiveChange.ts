@@ -1,6 +1,7 @@
 import { FieldValue, type Firestore } from "firebase-admin/firestore";
 import { logger } from "firebase-functions/v2";
 import { shouldArchive } from "./archive";
+import { isGroupDeleted } from "./groups";
 
 export interface DocChange {
   groupId: string;
@@ -19,13 +20,20 @@ export async function archiveChange(db: Firestore, change: DocChange): Promise<v
   const op = !after ? "delete" : "update";
   const archive = db.collection(`groups/${groupId}/_archive`);
 
-  await archive.doc().set({
-    collection: collectionId,
-    docId,
-    op,
-    data: before,
-    archivedAt: FieldValue.serverTimestamp(),
+  // Lesen und Schreiben in einer Transaktion: Beginnt die Löschung der Gruppe
+  // dazwischen, wiederholt Firestore die Transaktion und sieht den Vermerk.
+  const written = await db.runTransaction(async (tx) => {
+    if (await isGroupDeleted(tx, db, groupId)) return false;
+    tx.set(archive.doc(), {
+      collection: collectionId,
+      docId,
+      op,
+      data: before,
+      archivedAt: FieldValue.serverTimestamp(),
+    });
+    return true;
   });
+  if (!written) return;
 
   logger.info("archived", { groupId, collectionId, docId, op });
 

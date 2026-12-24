@@ -1,7 +1,9 @@
-import type { Firestore } from "firebase-admin/firestore";
+import type { Firestore, QueryDocumentSnapshot } from "firebase-admin/firestore";
 import { birthdayYearFor, daysUntil } from "../shared/dates";
 import { hasFreshOwnWish } from "../wishlistReminder";
 import { issueMagicToken } from "./magicToken";
+import { mailName, singleAddress } from "./sanitize";
+import { mailErrorCode } from "./smtp";
 
 interface ReminderStage {
   days: number;
@@ -26,6 +28,8 @@ export interface ReminderMail {
   groupId: string;
 }
 
+type SendReminder = (mail: ReminderMail) => Promise<void>;
+
 /**
  * Kern von sendBirthdayReminders: alle Personen aller Gruppen durchgehen und
  * je Stufe (60/30/14 Tage ± Toleranz) höchstens eine Mail pro Geburtstagsjahr
@@ -33,82 +37,84 @@ export interface ReminderMail {
  */
 export async function runBirthdayReminders(
   db: Firestore,
-  send: (mail: ReminderMail) => Promise<void>,
+  send: SendReminder,
   today: Date = new Date(),
-): Promise<{ scanned: number; queued: number }> {
+): Promise<{ scanned: number; queued: number; failed: number }> {
   const personsSnap = await db.collectionGroup("persons").get();
   let queued = 0;
-  let scanned = 0;
+  let failed = 0;
 
   for (const personDoc of personsSnap.docs) {
-    scanned += 1;
-    const person = personDoc.data() as {
-      name?: string;
-      birthday?: string;
-      email?: string;
-      emailOptIn?: boolean;
-      notificationsSent?: Record<string, number>;
-    };
-
-    const email = person.email?.trim();
-    if (!email) continue;
-    if (person.emailOptIn === false) continue;
-    if (!person.birthday) continue;
-
-    const groupId = personDoc.ref.parent.parent?.id;
-    if (!groupId) continue;
-
-    const daysLeft = daysUntil(person.birthday, today);
-    const bdYear = birthdayYearFor(person.birthday, today);
-    if (daysLeft == null || bdYear == null) continue;
-
-    for (const stage of REMINDER_STAGES) {
-      if (Math.abs(daysLeft - stage.days) > REMINDER_TOLERANCE_DAYS) continue;
-
-      const marker = `reminder-${stage.key}-${bdYear}`;
-      if (person.notificationsSent?.[marker]) continue;
-
-      // 30/14 Tage: entfällt nur bei einem frischen, eigenen Wunsch (B27) –
-      // alte Wünsche und Einträge von Freunden zählen nicht.
-      if (stage.conditional) {
-        if (await hasFreshOwnWish(db, groupId, personDoc.id, today.getTime())) {
-          // Still mark as "sent" so we don't re-check next day.
-          await personDoc.ref.update({
-            [`notificationsSent.${marker}`]: today.getTime(),
-          });
-          continue;
-        }
-      }
-
-      const magicToken = await issueMagicToken(db, groupId, personDoc.id, today.getTime());
-
-      try {
-        await send({
-          to: email,
-          name: person.name ?? "",
-          daysLeft: stage.days,
-          magicToken,
-          personId: personDoc.id,
-          groupId,
-        });
-      } catch (err) {
-        console.error(
-          `Failed to send reminder for ${personDoc.id} in ${groupId}:`,
-          err,
-        );
-        // Don't mark sent — try again on next cron tick.
-        continue;
-      }
-
-      await personDoc.ref.update({
-        [`notificationsSent.${marker}`]: today.getTime(),
-      });
-
-      queued += 1;
-      // Send at most one mail per person per run.
-      break;
+    try {
+      if (await remindPerson(db, personDoc, send, today)) queued += 1;
+    } catch (err) {
+      // Ein kaputter Eintrag oder ein Versandfehler darf die anderen nicht
+      // aufhalten. Ohne Marker versucht es der nächste Lauf erneut.
+      failed += 1;
+      console.error(`birthday-reminders: ${personDoc.ref.path} failed: ${mailErrorCode(err)}`);
     }
   }
 
-  return { scanned, queued };
+  return { scanned: personsSnap.docs.length, queued, failed };
+}
+
+/** Verschickt höchstens eine fällige Erinnerung; true, wenn eine rausging. */
+async function remindPerson(
+  db: Firestore,
+  personDoc: QueryDocumentSnapshot,
+  send: SendReminder,
+  today: Date,
+): Promise<boolean> {
+  // Die Regeln prüfen bei persons keine Feldtypen.
+  const person = personDoc.data() as {
+    name?: unknown;
+    birthday?: unknown;
+    email?: unknown;
+    emailOptIn?: unknown;
+    notificationsSent?: Record<string, unknown> | null;
+  };
+
+  const email = singleAddress(person.email);
+  if (!email || person.emailOptIn === false) return false;
+  if (typeof person.birthday !== "string") return false;
+
+  const groupRef = personDoc.ref.parent.parent;
+  if (!groupRef) return false;
+
+  const now = today.getTime();
+  const daysLeft = daysUntil(person.birthday, today);
+  const bdYear = birthdayYearFor(person.birthday, today);
+  if (daysLeft == null || bdYear == null) return false;
+
+  for (const stage of REMINDER_STAGES) {
+    if (Math.abs(daysLeft - stage.days) > REMINDER_TOLERANCE_DAYS) continue;
+
+    const marker = `reminder-${stage.key}-${bdYear}`;
+    if (person.notificationsSent?.[marker]) continue;
+
+    // Reste einer gelöschten Gruppe: niemanden mehr anschreiben.
+    if (!(await groupRef.get()).exists) return false;
+
+    // 30/14 Tage: entfällt nur bei einem frischen, eigenen Wunsch (B27) –
+    // alte Wünsche und Einträge von Freunden zählen nicht.
+    if (stage.conditional && (await hasFreshOwnWish(db, groupRef.id, personDoc.id, now))) {
+      // Still mark as "sent" so we don't re-check next day.
+      await personDoc.ref.update({ [`notificationsSent.${marker}`]: now });
+      continue;
+    }
+
+    const magicToken = await issueMagicToken(db, groupRef.id, personDoc.id, now);
+    await send({
+      to: email,
+      name: mailName(person.name),
+      daysLeft: stage.days,
+      magicToken,
+      personId: personDoc.id,
+      groupId: groupRef.id,
+    });
+    await personDoc.ref.update({ [`notificationsSent.${marker}`]: now });
+    // Send at most one mail per person per run.
+    return true;
+  }
+  return false;
 }

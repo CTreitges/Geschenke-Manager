@@ -542,3 +542,18 @@ describe("_rateLimits – Zähler des joinGroup-Rate-Limits (TS-GM)", () => {
     await assertFails(deleteDoc(doc(anon, own)));
   });
 });
+
+describe("_deletedGroups – Sperrvermerke gelöschter Gruppen", () => {
+  const own = "_deletedGroups/weg";
+
+  it("Clients können sie weder lesen, anlegen noch entfernen", async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), own), { deletedAt: 1 });
+    });
+    const db = dbAs("alice");
+    await assertFails(getDoc(doc(db, own)));
+    await assertFails(getDocs(collection(db, "_deletedGroups")));
+    await assertFails(setDoc(doc(db, "_deletedGroups/andere"), { deletedAt: 1 }));
+    await assertFails(deleteDoc(doc(db, own)));
+  });
+});

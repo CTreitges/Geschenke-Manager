@@ -1,7 +1,8 @@
 import type { Firestore } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
+import { readLiveGroup } from "./groups";
 import { verifyPassword } from "./password";
-import { releaseJoinAttempt, reserveJoinAttempt, type JoinCaller, type LimitScope } from "./rateLimit";
+import { releaseJoinAttempt, reserveJoinAttempt, type Caller, type LimitScope } from "./rateLimit";
 
 export interface JoinDeps {
   now?: () => number;
@@ -17,7 +18,7 @@ export interface JoinDeps {
  */
 export async function runJoinGroup(
   db: Firestore,
-  caller: JoinCaller,
+  caller: Caller,
   groupId: string,
   password: string,
   deps: JoinDeps = {},
@@ -36,7 +37,12 @@ export async function runJoinGroup(
 
   await verifyPassword(db, groupId, password);
 
-  await db.doc(`groups/${groupId}/members/${caller.uid}`).set({ joinedAt: now(), uid: caller.uid }, { merge: true });
+  // Erneut prüfen: Während der Passwortprüfung kann die Löschung begonnen haben.
+  await db.runTransaction(async (tx) => {
+    if (!(await readLiveGroup(tx, db, groupId))) throw new HttpsError("not-found", "Group not found");
+    const memberRef = db.doc(`groups/${groupId}/members/${caller.uid}`);
+    tx.set(memberRef, { joinedAt: now(), uid: caller.uid }, { merge: true });
+  });
   await releaseJoinAttempt(db, caller, now());
   return { ok: true };
 }

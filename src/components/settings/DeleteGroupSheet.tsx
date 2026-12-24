@@ -55,7 +55,8 @@ export function DeleteGroupSheet({
       <form onSubmit={submit} className="space-y-3 pb-1">
         <p className="m-0 text-meta leading-relaxed text-fg-soft">
           Das löscht <strong>alle Personen, Geschenke, Ideen, Wunschlisten und Abstimmungen</strong> dieser Gruppe vom
-          Server. Andere Mitglieder verlieren ebenfalls den Zugriff. Diese Aktion ist <strong>nicht umkehrbar</strong>.
+          Server. Andere Mitglieder verlieren ebenfalls den Zugriff. Diese Aktion ist <strong>nicht umkehrbar</strong>,
+          und die Gruppen-ID lässt sich danach nicht neu vergeben.
         </p>
         <p className="m-0 text-xs text-fg-muted">Feedback bleibt erhalten – es ist gruppenübergreifend.</p>
         <Input

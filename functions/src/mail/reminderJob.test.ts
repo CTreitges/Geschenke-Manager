@@ -83,8 +83,24 @@ describe("runBirthdayReminders", () => {
     const { sent, run } = setup({ "groups/a/persons/viele": { ...healthy, email: "a@example.org, b@example.org" } });
     await run();
     expect(sent).toEqual([]);
-    expect(logged.join("\n")).toContain("groups/a/persons/viele skipped");
+    expect(logged.join("\n")).toMatch(/groups\/a\/persons\/viele\S* skipped/);
     expect(logged.join("\n")).not.toContain("example.org");
+  });
+
+  it("schreibt je Eintrag nur eine Protokollzeile, auch bei Umbruch in der ID", async () => {
+    // Hier ohne die JSON-Umwandlung des Mitschnitts oben.
+    const lines: string[] = [];
+    console.error = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    console.warn = console.error;
+    const { run } = setup({
+      "groups/a/persons/x\nfalsche Zeile": { ...healthy, email: "ungültig" },
+      "groups/b/persons/y\nfalsche Zeile": healthy,
+    });
+    await run(async () => {
+      throw new Error("kaputt");
+    });
+    expect(lines).toHaveLength(2);
+    expect(lines.join("")).not.toContain("\n");
   });
 
   it("schreibt bei einem Versandfehler keine Adresse ins Protokoll", async () => {

@@ -52,7 +52,7 @@ export async function runBirthdayReminders(
       // Ein kaputter Eintrag oder ein Versandfehler darf die anderen nicht
       // aufhalten. Ohne Marker versucht es der nächste Lauf erneut.
       failed += 1;
-      console.error(`birthday-reminders: ${personDoc.ref.path} failed: ${mailErrorCode(err)}`);
+      console.error(`birthday-reminders: ${JSON.stringify(personDoc.ref.path)} failed: ${mailErrorCode(err)}`);
     }
   }
 
@@ -79,7 +79,7 @@ async function remindPerson(
   if (person.emailOptIn === false) return false;
   if (!email) {
     // Sonst bliebe unbemerkt, dass diese Person nie Post bekommt.
-    if (person.email) console.warn(`birthday-reminders: ${personDoc.ref.path} skipped: not a single valid address`);
+    if (person.email) console.warn(`birthday-reminders: ${JSON.stringify(personDoc.ref.path)} skipped: not a single valid address`);
     return false;
   }
   if (typeof person.birthday !== "string") return false;

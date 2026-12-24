@@ -52,7 +52,7 @@ export async function runTestMail(
   // wishlist-shortcut, not a dead URL.
   const magicToken = await issueMagicToken(db, groupId, personId, now);
 
-  console.log(`sendTestMail: person=${personId}`);
+  console.log(`sendTestMail: person=${JSON.stringify(personId)}`);
   try {
     await send({ to: email, name: mailName(person.name), magicToken });
   } catch (err) {

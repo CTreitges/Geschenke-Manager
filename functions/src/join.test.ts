@@ -60,9 +60,13 @@ describe("ipBucket", () => {
     expect(ipBucket("::ffff:203.0.113.9")).toBe("203.0.113.9");
     expect(ipBucket("::ffff:cb00:7109")).toBe("203.0.113.9");
   });
+
+  it.each(["", "   ", "%", "%eth0", "unknown", "203.0.113", "203.0.113.9:443"])("hat für %j keinen Schlüssel", (ip) => {
+    expect(ipBucket(ip)).toBeUndefined();
+  });
 });
 
-describe("IPv6-Zähler je /64", () => {
+describe("IP-Zähler", () => {
   async function exhaustIp(join: (uid: string, pw: string, ip?: string) => Promise<unknown>, ips: string[], tag = "a") {
     // Fehlversuche reihum aus den Adressen, je UID unter der UID-Grenze.
     for (let i = 0; i < JOIN_MAX_ATTEMPTS_PER_IP; i++) {
@@ -83,6 +87,18 @@ describe("IPv6-Zähler je /64", () => {
     await expect(join("neu1", PASSWORD, "2001:db8:0:2::a")).resolves.toEqual({ ok: true });
     await exhaustIp(join, ["::ffff:198.51.100.7"], "b");
     await expect(join("neu2", PASSWORD, "198.51.100.7")).rejects.toMatchObject({ code: "resource-exhausted" });
+  });
+
+  it("leere oder kaputte Adressen teilen keinen Zähler; die UID-Grenze gilt weiter", async () => {
+    const { join, docs } = setup();
+    await exhaustIp(join, ["%", "%eth0", "   ", "unknown"]);
+    await exhaustIp(join, ["unknown"], "b");
+    await expect(join("neu", PASSWORD, "%")).resolves.toEqual({ ok: true });
+    await expect(join("neu", PASSWORD, "unknown")).resolves.toEqual({ ok: true });
+    expect([...docs.keys()].filter((k) => k.startsWith(`${RATE_LIMIT_COLLECTION}/join_ip_`))).toEqual([]);
+
+    await failTimes(join, "attacker", JOIN_MAX_ATTEMPTS_PER_UID, "%");
+    await expect(join("attacker", PASSWORD, "%")).rejects.toMatchObject({ code: "resource-exhausted" });
   });
 });
 

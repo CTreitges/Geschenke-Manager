@@ -91,7 +91,7 @@ export function ipBucket(ip: string): string {
   return `${g.slice(0, 4).map((x) => x.toString(16)).join(":")}::/64`;
 }
 
-/** Für eine Firestore-TTL-Policy auf `_rateLimits.expireAt` (DEPLOY-Hinweis). */
+/** Für eine Firestore-TTL-Policy auf `_rateLimits.expireAt` (DEPLOY.md, Schritt 6). */
 function expireAt(windowStart: number, windowMs: number): Date {
   return new Date(windowStart + 2 * windowMs);
 }
@@ -158,9 +158,13 @@ export async function reserveGroupCreation(db: Firestore, caller: Caller, now: n
   return reserve(db, callerRules("create", caller, CREATE_WINDOW_MS, CREATE_MAX_PER_UID, CREATE_MAX_PER_IP), now);
 }
 
-/** Gehashter Schlüssel je Postfach; "Ben+x@…" zählt wie "ben@…". */
+/**
+ * Gehashter Schlüssel je Postfach. Groß-/Kleinschreibung, "+Zusatz" und Punkte
+ * vor dem @ zählen nicht: Viele Anbieter stellen all das demselben Postfach zu.
+ */
 function recipientKey(address: string): string {
-  const mailbox = address.toLowerCase().replace(/\+[^@]*@/, "@");
+  const [local, domain] = address.toLowerCase().split("@");
+  const mailbox = `${local.replace(/\+.*$/, "").replace(/\./g, "")}@${domain}`;
   return createHash("sha256").update(mailbox).digest("hex").slice(0, 32);
 }
 

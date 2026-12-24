@@ -59,7 +59,7 @@ describe("runTestMail", () => {
     expect(sent).toEqual([]);
   });
 
-  it.each(["a@example.org,b@example.org", "a@example.org; b@example.org", "Ben <a@example.org>", "team:a@example.org;", "ohne-at", "a@ex\nample.org", 42])(
+  it.each(["a@example.org,b@example.org", "a@example.org; b@example.org", "Ben <a@example.org>", "team:a@example.org;", "ohne-at", "a@ex\nample.org", "\u0001ben@example.org", 42])(
     "nimmt nur genau eine Adresse an: %j",
     async (email) => {
       const { docs, sent, mail } = setup({ ...BEN, email });
@@ -100,7 +100,7 @@ describe("runTestMail", () => {
 
   it("begrenzt je Empfänger über alle Nutzer, auch bei anderer Schreibweise", async () => {
     const { docs, mail, count } = setup();
-    ["ben@example.org", "BEN@example.org", "ben+1@example.org", " ben@Example.org ", "ben+2@example.org"].forEach((email, i) =>
+    ["ben@example.org", "BEN@example.org", "b.en+1@example.org", " ben@Example.org ", "ben@example．org"].forEach((email, i) =>
       docs.set(`groups/g1/persons/q${i}`, { name: "Q", email }),
     );
     expect(await count(5, (i) => mail(`u${i}`, undefined, `q${i}`))).toBe(3);

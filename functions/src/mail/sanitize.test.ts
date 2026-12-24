@@ -3,8 +3,19 @@ import { mailName, singleAddress } from "./sanitize";
 
 describe("singleAddress", () => {
   it("nimmt übliche Adressen an und schneidet Leerraum ab", () => {
-    for (const a of ["ben@example.org", "b.e-n+x@mail.example.co.at", "jörg@müller.example"]) {
+    for (const a of ["ben@example.org", "b.e-n+x@mail.example.co.at", "O'Neill_1@ex-ample.org"]) {
       expect(singleAddress(` ${a} `)).toBe(a);
+    }
+  });
+
+  it("vereinheitlicht die Schreibweise der Domain", () => {
+    expect(singleAddress("ben@EXAMPLE．org")).toBe("ben@example.org");
+    expect(singleAddress("ben@müller.example")).toBe("ben@xn--mller-kva.example");
+  });
+
+  it("lehnt unsichtbare Zeichen und Punkte am Ende ab", () => {
+    for (const a of ["\u0001ben@example.org", "b\u200ben@example.org", "ben\u007f@example.org", "ben@example.org.", "ben@example..org"]) {
+      expect(singleAddress(a)).toBeNull();
     }
   });
 
@@ -28,6 +39,13 @@ describe("mailName", () => {
 
   it("entfernt Umbrüche und unsichtbare Zeichen", () => {
     expect(mailName("Ben\r\n\u202eAna\u200b")).toBe("Ben Ana");
+  });
+
+  it("bleibt auch bei riesigen Eingaben schnell", () => {
+    // Ungekürzt braucht normalize() dafür mehrere Sekunden.
+    const start = Date.now();
+    mailName("a" + "\u0315\u0300".repeat(75_000));
+    expect(Date.now() - start).toBeLessThan(500);
   });
 
   it("zerschneidet beim Kürzen kein Emoji", () => {

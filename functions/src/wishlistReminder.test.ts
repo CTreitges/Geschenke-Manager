@@ -5,19 +5,21 @@ import { hasFreshOwnWish } from "./wishlistReminder";
 const DAY = 86_400_000;
 const NOW = Date.parse("2026-09-30T12:00:00Z");
 
-/** In-Memory-Firestore mit genau collection(path).where(field, "==", value).get(). */
+/** In-Memory-Firestore mit genau collection(path).where(field, "==", value).limit(n).get(). */
 function memoryDb(docs: Record<string, Record<string, unknown>>) {
   const queries: string[] = [];
   const db = {
     collection: (path: string) => ({
       where: (field: string, op: string, value: unknown) => ({
-        get: async () => {
-          queries.push(`${path} ${field} ${op} ${String(value)}`);
-          const hits = Object.entries(docs).filter(
-            ([k, v]) => k.startsWith(`${path}/`) && k.split("/").length === path.split("/").length + 1 && v[field] === value,
-          );
-          return { docs: hits.map(([k, v]) => ({ id: k.split("/").pop(), data: () => v })) };
-        },
+        limit: () => ({
+          get: async () => {
+            queries.push(`${path} ${field} ${op} ${String(value)}`);
+            const hits = Object.entries(docs).filter(
+              ([k, v]) => k.startsWith(`${path}/`) && k.split("/").length === path.split("/").length + 1 && v[field] === value,
+            );
+            return { docs: hits.map(([k, v]) => ({ id: k.split("/").pop(), data: () => v })) };
+          },
+        }),
       }),
     }),
   };

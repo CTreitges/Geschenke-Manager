@@ -24,14 +24,21 @@ describe("loadTokensByUid", () => {
       u1: { "tok-a": { ua: "x" }, "tok-b": { ua: "y" } },
       u2: {},
     });
-    await expect(loadTokensByUid(db, ["u1", "u2", "u3"])).resolves.toEqual({ u1: ["tok-a", "tok-b"] });
+    await expect(loadTokensByUid(db, ["u1", "u2", "u3"], "g1")).resolves.toEqual({ u1: ["tok-a", "tok-b"] });
+  });
+
+  it("wirft über 500 Geräten je Gruppe, statt zu kürzen", async () => {
+    const devices = (n: number, prefix: string) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${prefix}${i}`, {}]));
+    const { db } = fakeDb({ u1: devices(300, "a"), u2: devices(200, "b"), u3: devices(1, "c") });
+    expect(Object.values(await loadTokensByUid(db, ["u1", "u2"], "g1")).flat()).toHaveLength(500);
+    await expect(loadTokensByUid(db, ["u1", "u2", "u3"], "g1")).rejects.toThrow("g1");
   });
 
   it("liest jede UID nur einmal und ohne UIDs gar nicht", async () => {
     const { db, requested } = fakeDb({ u1: { t: {} } });
-    await loadTokensByUid(db, ["u1", "u1", ""]);
+    await loadTokensByUid(db, ["u1", "u1", ""], "g1");
     expect(requested).toEqual([["pushTokens/u1"]]);
-    await expect(loadTokensByUid(db, [])).resolves.toEqual({});
+    await expect(loadTokensByUid(db, [], "g1")).resolves.toEqual({});
     expect(requested).toHaveLength(1);
   });
 });

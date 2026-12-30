@@ -1,4 +1,5 @@
 import type { Firestore } from "firebase-admin/firestore";
+import { readGroupDocs } from "../paging";
 import type { PushMember } from "./recipients";
 
 /**
@@ -7,8 +8,8 @@ import type { PushMember } from "./recipients";
  * `notifyPolls` bleibt undefined, solange nie gesetzt (erbt dann notifyStack).
  */
 export async function loadPushMembers(db: Firestore, groupId: string): Promise<PushMember[]> {
-  const snap = await db.collection(`groups/${groupId}/members`).get();
-  return snap.docs.map((d) => {
+  const docs = await readGroupDocs(db.collection(`groups/${groupId}/members`), groupId);
+  return docs.map((d) => {
     const m = (d.data() ?? {}) as Partial<PushMember>;
     return {
       uid: d.id,

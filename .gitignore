@@ -13,6 +13,8 @@ out/
 .env
 .env.local
 .env.*.local
+# legt die Firebase-CLI an (functions/.env.<projekt>)
+functions/.env.*
 firebase-service-account.json
 
 # Firebase

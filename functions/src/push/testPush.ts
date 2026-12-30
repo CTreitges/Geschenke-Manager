@@ -25,7 +25,7 @@ export async function runTestPush(
   groupId: string,
   transport?: Transport,
 ): Promise<{ sent: number; failed: number }> {
-  const tokensByUid = await loadTokensByUid(db, [uid]);
+  const tokensByUid = await loadTokensByUid(db, [uid], groupId);
   const tokens = tokensByUid[uid] ?? [];
   if (tokens.length === 0) return { sent: 0, failed: 0 };
   const res = await sendAndCleanup(

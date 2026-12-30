@@ -14,6 +14,7 @@ import { runBirthdayReminders } from "./mail/reminderJob";
 import { sendMailViaSmtp, type MailContent } from "./mail/smtp";
 import { runTestMail } from "./mail/testMail";
 import { hashPassword, randomSalt, verifyPassword } from "./password";
+import { JOB_RESOURCES } from "./paging";
 import { runBirthdayPush } from "./push/birthdayJob";
 import { runTestPush } from "./push/testPush";
 
@@ -151,6 +152,7 @@ export const notifyUpcomingBirthdays = onSchedule(
     region: REGION,
     schedule: "0 8 * * *",
     timeZone: "Europe/Vienna",
+    ...JOB_RESOURCES,
   },
   async () => {
     const { sent, groups } = await runBirthdayPush(db);
@@ -281,6 +283,7 @@ export const sendBirthdayReminders = onSchedule(
     region: REGION,
     schedule: "every day 09:00",
     timeZone: "Europe/Berlin",
+    ...JOB_RESOURCES,
     secrets: [UNSUB_SECRET, BREVO_SMTP_USER, BREVO_SMTP_PASS],
   },
   async () => {

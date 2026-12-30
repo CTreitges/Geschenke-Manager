@@ -95,6 +95,19 @@ describe("handlePollWrite (onPollWritten)", () => {
     expect(messages[0].webpush?.headers?.TTL).toBe(String(48 * 3600));
   });
 
+  it.each(["ben/lea", "a//b"])("Starter-Kennung, die kein Dokument sein kann (%s): Push ohne Namen, kein Fehler", async (startedBy) => {
+    const { write, messages } = setup();
+    expect((await write(undefined, activePoll({ startedBy }))).sent).toBeGreaterThan(0);
+    expect(messages[0].data?.body).toBe("2 Ideen stehen zur Wahl – endet Fr 10:00.");
+  });
+
+  it("zu viele Mitglieder: kein Push und keine Wiederholung", async () => {
+    const members = Array.from({ length: 1001 }, (_, i) => [`groups/g1/members/m${i}`, { identityPersonId: "lea" }]);
+    const { write, messages } = setup(Object.fromEntries(members));
+    expect(await write(undefined, activePoll())).toEqual({ sent: 0, skipped: "group-too-large" });
+    expect(messages).toHaveLength(0);
+  });
+
   it("nichts, wenn das Geschenk fehlt, nicht offen ist oder die Runde schon abgelaufen ist", async () => {
     const { write, messages, docs } = setup({
       "groups/g1/gifts/gift2": { personId: "anna", status: "confirmed", participantIds: ["ben", "lea"] },
@@ -123,6 +136,17 @@ describe("onPollWritten – Zustellung (R10)", () => {
   it("läuft mit retry, sonst holt niemand einen gescheiterten Start-Push nach", () => {
     const endpoint = (onPollWritten as unknown as { __endpoint: { eventTrigger: { retry: boolean } } }).__endpoint;
     expect(endpoint.eventTrigger.retry).toBe(true);
+  });
+
+  it("gibt ein Ereignis nach einer Stunde auf, statt es weiter zu wiederholen", async () => {
+    const run = (ageMinutes: number) => {
+      const time = new Date(Date.now() - ageMinutes * 60_000).toISOString();
+      const event = { params: { groupId: "g1", giftId: "gift1" }, time };
+      return Promise.resolve(onPollWritten.run(event as unknown as Parameters<typeof onPollWritten.run>[0]));
+    };
+    // Ohne initialisiertes Admin-SDK scheitert jeder Versuch: ein Dauerfehler.
+    await expect(run(5)).rejects.toThrow();
+    await expect(run(61)).resolves.toBeUndefined();
   });
 });
 

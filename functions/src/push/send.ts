@@ -44,14 +44,18 @@ export interface SendResult {
   removed: number;
 }
 
-/** FCM-Data-Werte müssen Strings sein; leere Werte fallen weg. */
+/** Längster Wert in einer Meldung; FCM nimmt insgesamt höchstens 4 KB an. */
+export const MAX_DATA_CHARS = 300;
+
+/** FCM-Data-Werte müssen Strings sein; leere Werte fallen weg, lange werden gekürzt. */
 export function toDataStrings(
   data: SendInput["data"],
 ): Record<string, string> {
   const out: Record<string, string> = { v: "1" };
   for (const [key, value] of Object.entries(data)) {
     if (value === undefined || value === null) continue;
-    out[key] = String(value);
+    // Kein halbes Emoji am Ende stehen lassen.
+    out[key] = String(value).slice(0, MAX_DATA_CHARS).replace(/[\uD800-\uDBFF]$/, "");
   }
   return out;
 }
@@ -137,16 +141,17 @@ export async function sendAndCleanup(
 
   const cleanups: Promise<unknown>[] = [];
   for (const [uid, tokens] of Object.entries(input.tokensByUid)) {
-    for (const token of tokens) {
-      if (!stale.has(token)) continue;
-      result.removed += 1;
-      cleanups.push(
-        db
-          .doc(`pushTokens/${uid}`)
-          .update(new FieldPath(token), FieldValue.delete())
-          .catch(() => undefined), // Doc inzwischen weg: egal
-      );
-    }
+    const gone = tokens.filter((token) => stale.has(token));
+    if (gone.length === 0) continue;
+    result.removed += gone.length;
+    // Ein Schreibvorgang je UID, nicht je Token.
+    const [first, ...rest] = gone.map((token) => new FieldPath(token));
+    cleanups.push(
+      db
+        .doc(`pushTokens/${uid}`)
+        .update(first, FieldValue.delete(), ...rest.flatMap((field) => [field, FieldValue.delete()]))
+        .catch(() => undefined), // Doc inzwischen weg: egal
+    );
   }
   await Promise.all(cleanups);
   return result;

@@ -154,11 +154,7 @@ export function normalizePoll(raw: unknown): PollDoc {
 
 /** Wählerkreis: eingetragene Teilnehmer ohne die beschenkte Person, dedupliziert. */
 export function eligibleVoters(gift: GiftLike): string[] {
-  const out: string[] = [];
-  for (const id of gift.participantIds ?? []) {
-    if (id && id !== gift.personId && !out.includes(id)) out.push(id);
-  }
-  return out;
+  return [...new Set((gift.participantIds ?? []).filter((id) => id && id !== gift.personId))];
 }
 
 /**

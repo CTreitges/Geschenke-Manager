@@ -12,7 +12,8 @@ Produktion: Projekt `geschenke-manager-ec19e`. Alle Befehle aus dem Repo-Root, i
 1. Stand: `git status` sauber, `git log -1` = der freigegebene Commit.
 2. Tests/Build grün:
    `npx tsc -b && npm test && npm run build` ·
-   `npm --prefix functions run build && npm --prefix functions test`
+   `npm --prefix functions run build && npm --prefix functions test` ·
+   `npm run test:rules` · `npm run e2e` (beide gegen den lokalen Emulator)
 3. `.env.local` enthält die echten `VITE_FIREBASE_*`-Werte **inkl. `VITE_FIREBASE_VAPID_KEY`**
    (sonst schlägt „Mitteilungen einrichten“ fehl). `npm run build` danach erneut.
 4. `firebase --version` (≥ 15) und `node -v` (22.x). `functions/.env` (gitignored) muss
@@ -61,8 +62,16 @@ Abo-Entzug auslösen. Wer die App geöffnet hat, ist auf dem neuen Stand.
 # 5) Functions mit Node 22 – spätestens vor dem 30.10.2026 (Abschaltung Node 20)
 firebase deploy --only functions --project geschenke-manager-ec19e
 ```
-Aktualisiert alle 14 Functions auf Node 22, legt den Scheduler-Job `sweepPolls` und den
-Trigger `onPollWritten` an. Lösch-Prompt → **Nein**.
+Aktualisiert alle 14 Functions auf Node 22 (die drei geplanten Läufe mit 2 GiB und 300 s), legt den Scheduler-Job `sweepPolls` und den
+Trigger `onPollWritten` an. Von Hand in einem Terminal ausführen, die CLI fragt nach:
+- „The following functions will newly be retried in case of failure: … onPollWritten“, „Would you
+  like to proceed with deployment?“ → **Ja**, wenn nur `onPollWritten` genannt ist (so gewollt).
+  Bei „Nein“ wird nichts ausgerollt.
+- Lösch-Frage → **Nein**.
+- Eventuell am Ende: „How many days do you want to keep container images …“ → Vorgabe mit Enter
+  übernehmen (betrifft nur alte Bau-Images).
+- **Nie `--force`**, auch wenn die CLI es vorschlägt: Es bejaht auch die Lösch-Frage. Hält die CLI
+  das Terminal für nicht interaktiv, stattdessen `--interactive` anhängen.
 
 ```bash
 # 6) Einmalig: abgelaufene Zähler der Rate-Limits automatisch löschen lassen
@@ -101,9 +110,12 @@ Die Zähler enthalten Client-IPs und gehashte Mail-Adressen. Ohne diese Regel bl
 - **Rules:** Konsole → Firestore → Regeln → Verlauf → vorige Version veröffentlichen
   (erst nach Hosting-Rollback, sonst lehnt sie `notifyPolls` des neuen Clients ab).
 - **Functions:** vorigen Commit in eigenem Worktree auschecken
-  (`git worktree add ../gm-rollback <commit>`), dort `npm --prefix functions ci`, in
+  (`git worktree add ../gm-rollback <commit>`), dort `npm --prefix functions ci`,
+  `functions/.env` (und `functions/.env.geschenke-manager-ec19e`, falls vorhanden) aus dem bisherigen
+  Ordner nach `../gm-rollback/functions/` kopieren (gitignored, fehlt im neuen Worktree; sonst fragt
+  die CLI nach `MAIL_FROM`), in
   `functions/package.json` `engines.node` auf **22** lassen (Node 20 ist ab 30.10.2026 nicht mehr
   deploybar), dann `firebase deploy --only functions --project geschenke-manager-ec19e`.
-  Fragt die CLI nach dem Löschen von Functions: nur „Ja“, wenn ausschließlich
-  `sendTestPush`/`onPollWritten`/`sweepPolls` gelistet sind, sonst „Nein“.
+  Lösch-Frage → **Nein**, auch hier: `sendTestPush`, `onPollWritten` und `sweepPolls` laufen dann
+  im neuen Stand weiter. Sollen sie weg, ist das ein eigener Schritt nach Christofs OK.
 - **Indizes** nicht zurückrollen (schaden nicht).

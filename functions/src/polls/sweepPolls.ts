@@ -32,10 +32,17 @@ import {
   type PollCloseReason,
   type PollDoc,
 } from "../shared/poll";
+import { eachDocByGroup, GROUP_LIMITS, GroupTooLargeError, JOB_RESOURCES } from "../paging";
 import { readGift } from "./pollPush";
 import { sendPollPush, type PollPushDeps } from "./sendPollPush";
 
 const REGION = "europe-west1"; // wie index.ts
+
+/** Höchstens so viele laufende Abstimmungen je Gruppe und Lauf (die ersten nach ID). */
+export const MAX_POLLS_PER_GROUP = 100;
+
+/** Höchstens so viele Erinnerungen je Gruppe und Lauf, die übrigen folgen 5 Minuten später. */
+export const MAX_REMINDERS_PER_GROUP = 10;
 
 export type SweepAction =
   | { kind: "none" }
@@ -109,17 +116,22 @@ export interface SweepStats {
 export async function runPollSweep(deps: PollPushDeps, now: number): Promise<SweepStats> {
   const { db } = deps;
   const stats: SweepStats = { active: 0, legacy: 0, closed: {}, reminded: 0, sent: 0, errors: 0 };
-  const snap = await db.collectionGroup("polls").where("status", "==", "active").get();
+  const active = db.collectionGroup("polls").where("status", "==", "active");
 
-  for (const doc of snap.docs) {
+  let group: string | null = null;
+  let remindersLeft = 0;
+
+  await eachDocByGroup(db, active, async (doc, groupId) => {
     // Nur groups/{gid}/polls/{giftId}; Legacy-Top-Level /polls bleibt unberührt.
-    const groupRef = doc.ref.parent.parent;
-    if (!groupRef || groupRef.parent?.id !== "groups") {
+    if (groupId === null) {
       stats.legacy++;
-      continue;
+      return undefined;
+    }
+    if (groupId !== group) {
+      group = groupId;
+      remindersLeft = MAX_REMINDERS_PER_GROUP;
     }
     stats.active++;
-    const groupId = groupRef.id;
     const giftId = doc.id;
     try {
       const poll = normalizePoll(doc.data());
@@ -131,22 +143,27 @@ export async function runPollSweep(deps: PollPushDeps, now: number): Promise<Swe
         // Stumm schließen: onPollWritten sendet bei `closed` nichts.
         const reason = await closeIfStill(db, doc.ref, giftRef, poll.startedAt, now);
         if (reason) stats.closed[reason] = (stats.closed[reason] ?? 0) + 1;
-      } else if (action.kind === "remind" && gift) {
+      } else if (action.kind === "remind" && gift && remindersLeft > 0) {
+        remindersLeft--;
         const res = await sendPollPush(deps, { groupId, giftId, gift, poll, kind: "poll_reminder", now });
         if (res.skipped !== "duplicate") stats.reminded++;
+        if (res.skipped === "duplicate" || res.skipped === "no-voters") remindersLeft++; // hat nichts geladen
         stats.sent += res.sent;
       }
     } catch (err) {
       // Eine kaputte Abstimmung darf die anderen nicht aufhalten.
       stats.errors++;
       logger.error(`sweepPolls: ${groupId}/${giftId} fehlgeschlagen`, err);
+      // Jede weitere Erinnerung dieser Gruppe scheiterte genauso; Schließen geht weiter.
+      if (err instanceof GroupTooLargeError) remindersLeft = 0;
     }
-  }
+    return undefined;
+  }, { ...GROUP_LIMITS, docs: MAX_POLLS_PER_GROUP });
   return stats;
 }
 
 export const sweepPolls = onSchedule(
-  { region: REGION, schedule: "every 5 minutes", timeZone: "Europe/Vienna" },
+  { region: REGION, schedule: "every 5 minutes", timeZone: "Europe/Vienna", ...JOB_RESOURCES },
   async () => {
     const stats = await runPollSweep({ db: getFirestore() }, Date.now());
     const closed = Object.values(stats.closed).reduce((a, b) => a + (b ?? 0), 0);

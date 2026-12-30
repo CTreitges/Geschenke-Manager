@@ -41,6 +41,11 @@ function respond(codes: (string | null)[]): BatchResponse {
 }
 
 describe("toDataStrings", () => {
+  it("kürzt lange Werte", () => {
+    expect(toDataStrings({ title: "x".repeat(5000), url: "/g/g1" })).toEqual({ v: "1", title: "x".repeat(300), url: "/g/g1" });
+    expect(toDataStrings({ title: `${"x".repeat(299)}🎂` }).title).toBe("x".repeat(299));
+  });
+
   it("wandelt alle Werte in Strings, lässt leere weg und setzt v=1", () => {
     expect(toDataStrings({ a: 1, b: true, c: "x", d: undefined, e: null })).toEqual({
       v: "1",
@@ -112,6 +117,16 @@ describe("sendAndCleanup", () => {
     expect(result).toEqual({ sent: 1, failed: 1, removed: 2 });
     expect(updates.map((u) => u.path).sort()).toEqual(["pushTokens/u1", "pushTokens/u2"]);
     expect(updates.every((u) => u.field.includes("dead"))).toBe(true);
+  });
+
+  it("mehrere ungültige Tokens einer UID gehen in einem Schreibvorgang weg", async () => {
+    const calls: unknown[][] = [];
+    const db = { doc: () => ({ update: async (...args: unknown[]) => void calls.push(args) }) } as unknown as Firestore;
+    const transport: Transport = async (m) => respond(m.tokens.map(() => "messaging/registration-token-not-registered"));
+    const result = await sendAndCleanup(db, { groupId: "g1", tokens: ["a", "b"], tokensByUid: { u1: ["a", "b"] }, data: {} }, transport);
+    expect(result).toEqual({ sent: 0, failed: 2, removed: 2 });
+    expect(calls).toHaveLength(1);
+    expect([calls[0][0], calls[0][2]].map(String)).toEqual(["a", "b"]);
   });
 
   it("ohne Tokens wird nichts gesendet", async () => {

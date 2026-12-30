@@ -10,13 +10,19 @@
 import { getFirestore } from "firebase-admin/firestore";
 import { logger } from "firebase-functions/v2";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
+import { GroupTooLargeError } from "../paging";
 import { classifyTransition, normalizePoll, pollPhase } from "../shared/poll";
 import { readGift } from "./pollPush";
 import { sendPollPush, type PollPushDeps, type PollPushResult } from "./sendPollPush";
 
 const REGION = "europe-west1"; // wie index.ts
 
-export type PollWriteResult = PollPushResult | { sent: 0; skipped: "no-start" | "not-running" | "gift-not-open" };
+/** Ältere Ereignisse nicht mehr wiederholen: Ein Start-Push kommt dann ohnehin zu spät. */
+export const MAX_EVENT_AGE_MS = 60 * 60_000;
+
+export type PollWriteResult =
+  | PollPushResult
+  | { sent: 0; skipped: "no-start" | "not-running" | "gift-not-open" | "group-too-large" };
 
 /** Kern des Triggers (injizierbar/testbar): before/after = rohe Doc-Daten oder undefined. */
 export async function handlePollWrite(
@@ -33,7 +39,13 @@ export async function handlePollWrite(
   const gift = giftSnap.exists ? readGift(giftSnap.data()) : null;
   if (!gift || gift.status !== "open") return { sent: 0, skipped: "gift-not-open" };
 
-  return sendPollPush(deps, { groupId, giftId, gift, poll: after, kind: "poll_started", now });
+  try {
+    return await sendPollPush(deps, { groupId, giftId, gift, poll: after, kind: "poll_started", now });
+  } catch (err) {
+    // Wiederholen hilft hier nicht.
+    if (err instanceof GroupTooLargeError) return { sent: 0, skipped: "group-too-large" };
+    throw err;
+  }
 }
 
 export const onPollWritten = onDocumentWritten(
@@ -42,6 +54,10 @@ export const onPollWritten = onDocumentWritten(
   { document: "groups/{groupId}/polls/{giftId}", region: REGION, retry: true },
   async (event) => {
     const { groupId, giftId } = event.params;
+    if (Date.now() - Date.parse(event.time) > MAX_EVENT_AGE_MS) {
+      logger.warn("onPollWritten: Ereignis zu alt, kein Start-Push", { groupId, giftId });
+      return;
+    }
     const before = event.data?.before;
     const after = event.data?.after;
     const res = await handlePollWrite(
@@ -54,7 +70,7 @@ export const onPollWritten = onDocumentWritten(
         now: Date.now(),
       },
     );
-    if (res.sent > 0 || res.skipped === "duplicate" || res.skipped === "no-recipients") {
+    if (res.sent > 0 || res.skipped === "duplicate" || res.skipped === "no-recipients" || res.skipped === "group-too-large") {
       logger.info("onPollWritten: poll_started", { groupId, giftId, ...res });
     }
   },

@@ -1,4 +1,5 @@
 import type { Firestore } from "firebase-admin/firestore";
+import { readGroupDocs } from "./paging";
 import { isFreshOwnWish, type WishFreshnessLike } from "./shared/wishlist";
 
 /**
@@ -13,6 +14,6 @@ export async function hasFreshOwnWish(
   personId: string,
   now: number,
 ): Promise<boolean> {
-  const snap = await db.collection(`groups/${groupId}/wishlist`).where("personId", "==", personId).get();
-  return snap.docs.some((d) => isFreshOwnWish(d.data() as WishFreshnessLike, personId, now));
+  const wishes = db.collection(`groups/${groupId}/wishlist`).where("personId", "==", personId);
+  return (await readGroupDocs(wishes, groupId)).some((d) => isFreshOwnWish(d.data() as WishFreshnessLike, personId, now));
 }

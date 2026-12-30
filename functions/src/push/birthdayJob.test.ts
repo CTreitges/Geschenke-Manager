@@ -28,7 +28,7 @@ function memoryDb(initial: Record<string, Record<string, unknown>>) {
         );
         return [...ids].map((id) => ({ id }));
       },
-      get: async () => ({ docs: childrenOf(path).map(snap) }),
+      limit: () => ({ get: async () => ({ docs: childrenOf(path).map(snap) }) }),
       add: async (data: Record<string, unknown>) => {
         if (failAdd(++adds)) throw Object.assign(new Error("FCM nicht erreichbar"), { code: 14 });
         docs.set(`${path}/auto${++autoId}`, data);

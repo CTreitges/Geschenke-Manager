@@ -8,8 +8,12 @@ import {
 } from "./birthday";
 import { claimPushMarker, releasePushMarker } from "./markers";
 import { loadPushMembers } from "./members";
+import { readGroupDocs } from "../paging";
 import { sendAndCleanup } from "./send";
 import { loadTokensByUid } from "./tokens";
+
+/** Höchstens so viele Personen je Gruppe und Lauf, der Rest folgt am nächsten Tag des Fensters. */
+export const MAX_BIRTHDAYS_PER_GROUP = 25;
 
 /**
  * Täglicher Geburtstags-Push (notifyUpcomingBirthdays): pro Gruppe fällige
@@ -29,9 +33,9 @@ export async function runBirthdayPush(
   for (const groupRef of groupRefs) {
     const groupId = groupRef.id;
     try {
-      const personsSnap = await db.collection(`groups/${groupId}/persons`).get();
+      const personDocs = await readGroupDocs(db.collection(`groups/${groupId}/persons`), groupId);
       const persons: BirthdayPerson[] = [];
-      for (const p of personsSnap.docs) {
+      for (const p of personDocs) {
         const data = p.data() as { name?: unknown; birthday?: unknown };
         if (typeof data.birthday === "string" && typeof data.name === "string") {
           persons.push({ id: p.id, name: data.name, birthday: data.birthday });
@@ -44,13 +48,16 @@ export async function runBirthdayPush(
 
       // Tokens ALLER Mitglieder laden — auch der beschenkten Person, damit
       // ihre Geräte-Tokens unter anderen UIDs gesperrt werden können.
-      const tokensByUid = await loadTokensByUid(db, members.map((m) => m.uid));
+      const tokensByUid = await loadTokensByUid(db, members.map((m) => m.uid), groupId);
       const plans = planBirthdayPushes({ groupId, persons, members, tokensByUid, today });
       if (plans.length === 0) continue;
       groups++;
 
+      let handled = 0;
       for (const plan of plans) {
+        if (handled >= MAX_BIRTHDAYS_PER_GROUP) break;
         if (!(await claimPushMarker(db, groupId, plan.markerId, "birthday"))) continue;
+        handled++;
         let delivered = false;
         try {
           for (const push of [plan.others, plan.self]) {

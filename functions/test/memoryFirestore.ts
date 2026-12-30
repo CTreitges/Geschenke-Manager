@@ -2,7 +2,8 @@
 // Bildet nur ab, was polls/* und push/* aufrufen: doc/collection/
 // collectionGroup mit where("==")-Filter, getAll, create/update/set und
 // runTransaction (Reads zuerst, Writes beim Commit), dazu recursiveDelete,
-// listCollections, merge und Punktpfade in update. Liegt außerhalb von
+// listCollections, merge und Punktpfade in update, limit/startAfter in Pfad-
+// reihenfolge und select() ohne Felder. Liegt außerhalb von
 // src/, damit tsc es nicht nach lib/ baut und es nie deployt wird.
 
 import type { Firestore } from "firebase-admin/firestore";
@@ -13,6 +14,8 @@ type Data = Record<string, unknown>;
 export interface MemoryFirestoreOptions {
   /** Läuft vor jeder Transaktion — simuliert parallele Writes (z. B. Verlängern). */
   beforeTransaction?: (docs: Map<string, Data>) => void;
+  /** Liefert eine Abfrage mehr Docs, „stürzt der Prozess ab“: get() kehrt nie zurück, `crashed` wirft. */
+  maxDocsPerGet?: number;
   /** Läuft je von recursiveDelete gelöschtem Doc — ersetzt den Firestore-Trigger. */
   onDelete?: (path: string, before: Data) => void;
 }
@@ -32,6 +35,7 @@ interface DocRef {
   create: (data: Data) => Promise<void>;
   set: (data: Data, opts?: { merge?: boolean }) => Promise<void>;
   update: (data: unknown, ...rest: unknown[]) => Promise<void>;
+  delete: () => Promise<void>;
   listCollections: () => Promise<CollRef[]>;
 }
 
@@ -46,6 +50,19 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
   let autoId = 0;
 
   const segments = (path: string) => path.split("/").filter(Boolean);
+  /** Reihenfolge wie Firestore nach documentId: Abschnitt für Abschnitt. */
+  const comparePaths = (a: string, b: string): number => {
+    const [x, y] = [segments(a), segments(b)];
+    for (let i = 0; i < Math.min(x.length, y.length); i++) {
+      if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+    }
+    return x.length - y.length;
+  };
+  let crash: (err: Error) => void = () => undefined;
+  const crashed = new Promise<never>((_, reject) => {
+    crash = reject;
+  });
+  crashed.catch(() => undefined);
 
   function collRef(path: string): CollRef {
     const parts = segments(path);
@@ -94,6 +111,7 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
       create: async (data) => applyCreate(path, data),
       set: async (data, opts) => applySet(path, data, opts),
       update: async (data) => applyUpdate(path, data),
+      delete: async () => void docs.delete(path),
       listCollections: async () => {
         const below = [...docs.keys()].filter((k) => k.startsWith(`${path}/`));
         return [...new Set(below.map((k) => segments(k)[parts.length]))].map((id) => collRef(`${path}/${id}`));
@@ -107,26 +125,58 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
     return [...docs.keys()].filter((k) => k.startsWith(`${path}/`) && segments(k).length === depth);
   }
 
-  function query(paths: () => string[], filters: [string, unknown][] = []) {
+  interface QueryState {
+    filters: [string, unknown][];
+    max?: number;
+    after?: string;
+    idsOnly?: boolean;
+  }
+
+  function query(paths: () => string[], state: QueryState = { filters: [] }) {
+    const { filters, max, after, idsOnly } = state;
+    const more = (extra: Partial<QueryState>) => query(paths, { ...state, ...extra });
     return {
       where: (field: string, op: string, value: unknown) => {
         if (op !== "==") throw new Error(`memoryFirestore: Operator ${op} nicht unterstützt`);
-        return query(paths, [...filters, [field, value]]);
+        return more({ filters: [...filters, [field, value]] });
       },
       // Reihenfolge ist für die Tests egal.
-      orderBy: () => query(paths, filters),
+      orderBy: () => more({}),
+      limit: (n: number) => more({ max: n }),
+      startAfter: (cursor: { path?: string; ref?: DocRef }) => more({ after: cursor.ref?.path ?? cursor.path }),
+      select: (...fields: string[]) => {
+        if (fields.length > 0) throw new Error("memoryFirestore: select nur ohne Felder");
+        return more({ idsOnly: true });
+      },
       get: async () => {
-        const matching = paths().filter((p) => filters.every(([f, v]) => docs.get(p)?.[f] === v));
-        return { docs: matching.map(snapOf), size: matching.length, empty: matching.length === 0 };
+        const matching = paths()
+          .filter((p) => filters.every(([f, v]) => docs.get(p)?.[f] === v))
+          .sort(comparePaths)
+          .filter((p) => after === undefined || comparePaths(p, after) > 0)
+          .slice(0, max);
+        if (options.maxDocsPerGet !== undefined && matching.length > options.maxDocsPerGet) {
+          crash(new Error(`Speicher voll: ${matching.length} Docs in einer Abfrage`));
+          return new Promise<never>(() => undefined);
+        }
+        return { docs: matching.map((p) => (idsOnly ? { ...snapOf(p), data: () => ({}) } : snapOf(p))), size: matching.length, empty: matching.length === 0 };
       },
     };
   }
 
   const db = {
-    doc: (path: string) => docRef(path),
+    doc: (path: string) => {
+      // Wie das Admin-SDK: eine ungerade Zahl an Abschnitten ist kein Dokument.
+      if (path.includes("//") || segments(path).length % 2 !== 0) throw new Error(`Kein Dokument-Pfad: ${path}`);
+      return docRef(path);
+    },
     collection: (path: string) => ({
       ...collRef(path),
       ...query(() => childrenOf(path)),
+      listDocuments: async () => {
+        const depth = segments(path).length;
+        const below = [...docs.keys()].filter((k) => k.startsWith(`${path}/`));
+        return [...new Set(below.map((k) => segments(k)[depth]))].sort().map((id) => docRef(`${path}/${id}`));
+      },
       doc: (id: string = `auto${++autoId}`) => docRef(`${path}/${id}`),
       add: async (data: Data) => {
         const ref = docRef(`${path}/auto${++autoId}`);
@@ -198,7 +248,7 @@ export function memoryFirestore(initial: Record<string, Data>, options: MemoryFi
   /** Alle Docs direkt unter `path` (z. B. groups/g1/_push) als Pfad → Daten. */
   const list = (path: string) => Object.fromEntries(childrenOf(path).map((p) => [p, docs.get(p)]));
 
-  return { db: db as unknown as Firestore, docs, list };
+  return { db: db as unknown as Firestore, docs, list, crashed };
 }
 
 /** Versand-Attrappe: merkt sich jede Multicast-Nachricht, alle Tokens „zugestellt“. */

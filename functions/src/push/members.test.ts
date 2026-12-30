@@ -6,10 +6,12 @@ function fakeDb(docs: Record<string, Record<string, unknown> | undefined>) {
   const paths: string[] = [];
   const db = {
     collection: (path: string) => ({
-      get: async () => {
-        paths.push(path);
-        return { docs: Object.entries(docs).map(([id, data]) => ({ id, data: () => data })) };
-      },
+      limit: () => ({
+        get: async () => {
+          paths.push(path);
+          return { docs: Object.entries(docs).map(([id, data]) => ({ id, data: () => data })) };
+        },
+      }),
     }),
   };
   return { db: db as unknown as Firestore, paths };

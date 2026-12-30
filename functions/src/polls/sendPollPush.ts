@@ -2,6 +2,8 @@
 // den Trigger onPollWritten und den Scheduler sweepPolls.
 
 import type { Firestore } from "firebase-admin/firestore";
+import { logger } from "firebase-functions/v2";
+import { GROUP_LIMITS } from "../paging";
 import { claimPushMarker, releasePushMarker } from "../push/markers";
 import { loadPushMembers } from "../push/members";
 import { selectRecipients } from "../push/recipients";
@@ -35,11 +37,20 @@ export interface PollPushResult {
   skipped?: "no-round" | "no-voters" | "duplicate" | "no-recipients" | "throttled";
 }
 
+/**
+ * Name für den Text, sonst "". Er ist nur Zierde, an einem unlesbaren
+ * Namen (auch: keine gültige Doc-ID) soll der Versand nicht scheitern.
+ */
 async function personName(db: Firestore, groupId: string, personId: string | undefined): Promise<string> {
   if (!personId) return "";
-  const snap = await db.doc(`groups/${groupId}/persons/${personId}`).get();
-  const name = snap.exists ? (snap.data() as { name?: unknown } | undefined)?.name : undefined;
-  return typeof name === "string" ? name : "";
+  try {
+    const snap = await db.doc(`groups/${groupId}/persons/${personId}`).get();
+    const name = snap.exists ? (snap.data() as { name?: unknown } | undefined)?.name : undefined;
+    return typeof name === "string" ? name : "";
+  } catch {
+    logger.warn(`Abstimmungs-Push in ${groupId}: Name nicht lesbar, Text ohne Namen`);
+    return "";
+  }
 }
 
 /**
@@ -97,19 +108,21 @@ async function loadAndSend(deps: PollPushDeps, input: PollPushInput, eligible: s
   const suggestionsSnap = await db
     .collection(`groups/${groupId}/suggestions`)
     .where("giftId", "==", giftId)
+    .select() // nur die IDs
+    .limit(GROUP_LIMITS.docs)
     .get();
   const suggestionIds = suggestionsSnap.docs.map((d) => d.id);
 
   let requireNoVote: Set<string> | undefined;
   if (kind === "poll_reminder") {
-    const { missing } = countVoters(poll, eligible, suggestionIds);
-    requireNoVote = new Set(eligible.filter((pid) => !missing.includes(pid)));
+    const missing = new Set(countVoters(poll, eligible, suggestionIds).missing);
+    requireNoVote = new Set(eligible.filter((pid) => !missing.has(pid)));
   }
 
   const members = await loadPushMembers(db, groupId);
   // Tokens ALLER Mitglieder: auch die der beschenkten Person, damit ihre
   // Geräte unter anderen UIDs gesperrt werden können.
-  const tokensByUid = await loadTokensByUid(db, members.map((m) => m.uid));
+  const tokensByUid = await loadTokensByUid(db, members.map((m) => m.uid), groupId);
   const tokens = selectRecipients({
     members,
     tokensByUid,
